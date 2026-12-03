@@ -169,6 +169,8 @@ enum ProseListMetrics {
 /// reproduce the per-block views' indents and gaps.
 struct ProseFlowBuilder {
   let config: MarkdownRenderConfig
+  /// The screen's pixels per point, which SwiftUI rounds view sizes to.
+  let displayScale: CGFloat
 
   /// The paragraph line spacing `SingleBlockView` gives a `.paragraph` (headings get none).
   static let paragraphLineSpacing: CGFloat = 5
@@ -177,12 +179,13 @@ struct ProseFlowBuilder {
   /// Gap owed before the next emitted line block.
   private var pendingGap: CGFloat = 0
 
-  init(config: MarkdownRenderConfig) {
+  init(config: MarkdownRenderConfig, displayScale: CGFloat) {
     self.config = config
+    self.displayScale = displayScale
   }
 
-  static func build(_ blocks: [MarkdownRenderable], config: MarkdownRenderConfig) -> NSMutableAttributedString {
-    var builder = ProseFlowBuilder(config: config)
+  static func build(_ blocks: [MarkdownRenderable], config: MarkdownRenderConfig, displayScale: CGFloat = 3) -> NSMutableAttributedString {
+    var builder = ProseFlowBuilder(config: config, displayScale: displayScale)
     builder.appendBlocks(blocks, indent: 0, spacing: config.blockSpacing)
     return builder.output
   }
@@ -238,7 +241,7 @@ struct ProseFlowBuilder {
         let font = config.orderedListStyle.textFonts.bold ?? config.orderedListStyle.textFonts.normal
         let text = "\(number)."
         kind = .number(text, font: font, color: MDColor(config.orderedListStyle.textColor))
-        markerWidth = Self.textWidth(text, font: font, kerning: config.orderedListStyle.textFonts.preferredLetterSpacing)
+        markerWidth = Self.textWidth(text, font: font, kerning: config.orderedListStyle.textFonts.preferredLetterSpacing, scale: displayScale)
       case .badge(let badge):
         kind = .badge("\(number)", badge)
         markerWidth = badge.size
@@ -356,11 +359,10 @@ struct ProseFlowBuilder {
   }
 
   /// The width SwiftUI gives `Text(verbatim:)` in this font (`OrderedListView`'s marker).
-  static func textWidth(_ text: String, font: MDFont, kerning: CGFloat?) -> CGFloat {
+  static func textWidth(_ text: String, font: MDFont, kerning: CGFloat?, scale: CGFloat) -> CGFloat {
     var attributes: [NSAttributedString.Key: Any] = [.font: font]
     if let kerning { attributes[.kern] = kerning }
     // SwiftUI sizes the marker's `Text` up to a whole screen pixel, not a whole point.
-    let scale = UIScreen.main.scale
     return ceil((text as NSString).size(withAttributes: attributes).width * scale) / scale
   }
 }
@@ -370,11 +372,12 @@ struct ProseFlowBuilder {
 /// A `.prose` segment: its blocks drawn into one `ParagraphView`.
 struct ProseFlowView: View {
   @Environment(\.markdownConfig) var config: MarkdownRenderConfig
+  @Environment(\.displayScale) var displayScale: CGFloat
   let blocks: [MarkdownRenderable]
 
   var body: some View {
     // Full width: each block's paragraph style keeps the room its own row's spacers kept.
-    ParagraphView(contents: ProseFlowCache.shared.text(for: blocks, config: config))
+    ParagraphView(contents: ProseFlowCache.shared.text(for: blocks, config: config, displayScale: displayScale))
       .fixedSize(horizontal: false, vertical: true)
       .frame(maxWidth: .infinity, alignment: .leading)
   }
@@ -390,10 +393,12 @@ final class ProseFlowCache {
   private final class Entry {
     let sources: [NSAttributedString]
     let config: MarkdownRenderConfig
+    let displayScale: CGFloat
     let text: NSMutableAttributedString
-    init(sources: [NSAttributedString], config: MarkdownRenderConfig, text: NSMutableAttributedString) {
+    init(sources: [NSAttributedString], config: MarkdownRenderConfig, displayScale: CGFloat, text: NSMutableAttributedString) {
       self.sources = sources
       self.config = config
+      self.displayScale = displayScale
       self.text = text
     }
   }
@@ -404,15 +409,15 @@ final class ProseFlowCache {
     cache.countLimit = 500
   }
 
-  func text(for blocks: [MarkdownRenderable], config: MarkdownRenderConfig) -> NSMutableAttributedString {
+  func text(for blocks: [MarkdownRenderable], config: MarkdownRenderConfig, displayScale: CGFloat) -> NSMutableAttributedString {
     let sources = Self.sources(of: blocks)
     let key = blocks.map(\.id).joined(separator: "|") as NSString
-    if let entry = cache.object(forKey: key), entry.config == config, entry.sources.count == sources.count,
+    if let entry = cache.object(forKey: key), entry.config == config, entry.displayScale == displayScale, entry.sources.count == sources.count,
        zip(entry.sources, sources).allSatisfy({ $0 === $1 }) {
       return entry.text
     }
-    let text = ProseFlowBuilder.build(blocks, config: config)
-    cache.setObject(Entry(sources: sources, config: config, text: text), forKey: key)
+    let text = ProseFlowBuilder.build(blocks, config: config, displayScale: displayScale)
+    cache.setObject(Entry(sources: sources, config: config, displayScale: displayScale, text: text), forKey: key)
     return text
   }
 
@@ -489,6 +494,7 @@ enum ProseListMarkerRenderer {
 /// A block drawn in a text view of its own is as tall as its text rounded up to a whole point
 /// (`ParagraphView.sizeThatFits`). In merged prose each block's rounding is added to the gap
 /// above the next block, so every block starts where it did with one view per block.
+@MainActor
 enum ProseBlockRounding {
   struct Result {
     var changed = false
@@ -534,8 +540,7 @@ enum ProseBlockRounding {
       let firstStyle = style.mutableCopy() as! NSMutableParagraphStyle
       firstStyle.paragraphSpacingBefore = 0
       alone.addAttribute(.paragraphStyle, value: firstStyle, range: NSRange(location: 0, length: firstInBlock.length))
-      let height = alone.boundingRect(with: CGSize(width: width, height: .greatestFiniteMagnitude),
-                                      options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil).height
+      let height = ProseBlockMeasurer.height(of: alone, width: width)
       let rounded = height.rounded(.up)
       below = max(0, lineHalf + markerHalf - rounded)
       carry = rounded - height + below
@@ -549,6 +554,26 @@ enum ProseBlockRounding {
 #endif
 
 #if canImport(UIKit)
+/// Measures a block as its own text view would be measured: the same text system and
+/// settings as `ParagraphUIView`, so merged blocks land exactly where their views did.
+@MainActor
+enum ProseBlockMeasurer {
+  private static let textView: UITextView = {
+    let view = UITextView(frame: .zero, textContainer: nil)
+    view.isEditable = false
+    view.isScrollEnabled = false
+    view.textContainerInset = .zero
+    view.textContainer.lineFragmentPadding = 0
+    view.textContainer.lineBreakMode = .byWordWrapping
+    return view
+  }()
+
+  static func height(of text: NSAttributedString, width: CGFloat) -> CGFloat {
+    textView.attributedText = text
+    return textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+  }
+}
+
 /// The blocks of a merged prose text: each block's range, without the break that ends it.
 enum ProseBlocks {
   static func ranges(in text: NSAttributedString) -> [NSRange] {
