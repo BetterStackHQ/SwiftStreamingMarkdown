@@ -38,14 +38,23 @@ struct SingleBlockView: View {
   var body: some View {
     Group {
       switch renderable {
+      // Each block fills the row: the trailing Spacer keeps the layout the Better Stack
+      // apps are tuned to. Upstream #162 dropped it so blocks hug their text; adopting
+      // that changes wrapping and placement in the apps, so it waits for a product call.
       case .heading(_, _, let contents):
-        ParagraphView(contents: contents)
-          .transition(.opacity)
-          .accessibilityAddTraits(.isHeader)
+        HStack(spacing: 0) {
+          ParagraphView(contents: contents)
+            .transition(.opacity)
+            .accessibilityAddTraits(.isHeader)
+          Spacer()
+        }
       case .paragraph(_, let contents):
-        ParagraphView(contents: contents, lineSpacing: 5)
-          .fixedSize(horizontal: false, vertical: true)
-          .transition(.opacity)
+        HStack(spacing: 0) {
+          ParagraphView(contents: contents, lineSpacing: 5)
+            .fixedSize(horizontal: false, vertical: true)
+            .transition(.opacity)
+          Spacer()
+        }
       case .latex(_, let latexString):
         ScrollView(.horizontal) {
           HStack(spacing: 0) {
@@ -53,8 +62,8 @@ struct SingleBlockView: View {
             Spacer()
           }
         }.scrollIndicators(.hidden)
-      case .orderedList(_, let items):
-        OrderedListView(items: items)
+      case .orderedList(_, let items, let start):
+        OrderedListView(items: items, start: start)
       case .unorderedList(_, let items, let nestedLevel):
         UnorderedListView(items: items, nestedLevel: nestedLevel)
       case .codeBlock(_, let language, let code):

@@ -11,6 +11,7 @@ extension MarkdownRenderConfig {
   public func withShouldAnimateText(value: Bool) -> MarkdownRenderConfig {
     MarkdownRenderConfig(
       shouldAnimateText: value,
+      disableSmartTypography: disableSmartTypography,
       blockQuoteStyle: blockQuoteStyle,
       headingStyle: headingStyle,
       orderedListStyle: orderedListStyle,
@@ -19,6 +20,7 @@ extension MarkdownRenderConfig {
       inlineStyle: inlineStyle,
       textContextMenu: textContextMenu,
       citationConfig: citationConfig,
+      inlineImageConfig: inlineImageConfig,
       codeBlockConfig: codeBlockConfig,
       blockSpacing: blockSpacing,
       textSelectionConfig: textSelectionConfig,
@@ -30,6 +32,7 @@ extension MarkdownRenderConfig {
   public func withBlockQuoteStyle(value: MarkdownTextStyle) -> MarkdownRenderConfig {
     MarkdownRenderConfig(
       shouldAnimateText: shouldAnimateText,
+      disableSmartTypography: disableSmartTypography,
       blockQuoteStyle: value,
       headingStyle: headingStyle,
       orderedListStyle: orderedListStyle,
@@ -38,6 +41,7 @@ extension MarkdownRenderConfig {
       inlineStyle: inlineStyle,
       textContextMenu: textContextMenu,
       citationConfig: citationConfig,
+      inlineImageConfig: inlineImageConfig,
       codeBlockConfig: codeBlockConfig,
       blockSpacing: blockSpacing,
       textSelectionConfig: textSelectionConfig,
@@ -49,6 +53,7 @@ extension MarkdownRenderConfig {
   public func withHeadingStyle(value: MarkdownHeadingTextStyle) -> MarkdownRenderConfig {
     MarkdownRenderConfig(
       shouldAnimateText: shouldAnimateText,
+      disableSmartTypography: disableSmartTypography,
       blockQuoteStyle: blockQuoteStyle,
       headingStyle: value,
       orderedListStyle: orderedListStyle,
@@ -57,6 +62,7 @@ extension MarkdownRenderConfig {
       inlineStyle: inlineStyle,
       textContextMenu: textContextMenu,
       citationConfig: citationConfig,
+      inlineImageConfig: inlineImageConfig,
       codeBlockConfig: codeBlockConfig,
       blockSpacing: blockSpacing,
       textSelectionConfig: textSelectionConfig,
@@ -68,6 +74,7 @@ extension MarkdownRenderConfig {
   public func withOrderedListStyle(value: MarkdownTextStyle) -> MarkdownRenderConfig {
     MarkdownRenderConfig(
       shouldAnimateText: shouldAnimateText,
+      disableSmartTypography: disableSmartTypography,
       blockQuoteStyle: blockQuoteStyle,
       headingStyle: headingStyle,
       orderedListStyle: value,
@@ -76,6 +83,7 @@ extension MarkdownRenderConfig {
       inlineStyle: inlineStyle,
       textContextMenu: textContextMenu,
       citationConfig: citationConfig,
+      inlineImageConfig: inlineImageConfig,
       codeBlockConfig: codeBlockConfig,
       blockSpacing: blockSpacing,
       textSelectionConfig: textSelectionConfig,
@@ -87,6 +95,7 @@ extension MarkdownRenderConfig {
   public func withParagraphStyle(value: MarkdownTextStyle) -> MarkdownRenderConfig {
     MarkdownRenderConfig(
       shouldAnimateText: shouldAnimateText,
+      disableSmartTypography: disableSmartTypography,
       blockQuoteStyle: blockQuoteStyle,
       headingStyle: headingStyle,
       orderedListStyle: orderedListStyle,
@@ -95,6 +104,7 @@ extension MarkdownRenderConfig {
       inlineStyle: inlineStyle,
       textContextMenu: textContextMenu,
       citationConfig: citationConfig,
+      inlineImageConfig: inlineImageConfig,
       codeBlockConfig: codeBlockConfig,
       blockSpacing: blockSpacing,
       textSelectionConfig: textSelectionConfig,
@@ -106,6 +116,7 @@ extension MarkdownRenderConfig {
   public func withTableStyle(value: MarkdownTableTextStyle) -> MarkdownRenderConfig {
     MarkdownRenderConfig(
       shouldAnimateText: shouldAnimateText,
+      disableSmartTypography: disableSmartTypography,
       blockQuoteStyle: blockQuoteStyle,
       headingStyle: headingStyle,
       orderedListStyle: orderedListStyle,
@@ -114,6 +125,7 @@ extension MarkdownRenderConfig {
       inlineStyle: inlineStyle,
       textContextMenu: textContextMenu,
       citationConfig: citationConfig,
+      inlineImageConfig: inlineImageConfig,
       codeBlockConfig: codeBlockConfig,
       blockSpacing: blockSpacing,
       textSelectionConfig: textSelectionConfig,
@@ -125,6 +137,7 @@ extension MarkdownRenderConfig {
   public func withInlineStyle(value: MarkdownInlineTextStyle) -> MarkdownRenderConfig {
     MarkdownRenderConfig(
       shouldAnimateText: shouldAnimateText,
+      disableSmartTypography: disableSmartTypography,
       blockQuoteStyle: blockQuoteStyle,
       headingStyle: headingStyle,
       orderedListStyle: orderedListStyle,
@@ -133,6 +146,7 @@ extension MarkdownRenderConfig {
       inlineStyle: value,
       textContextMenu: textContextMenu,
       citationConfig: citationConfig,
+      inlineImageConfig: inlineImageConfig,
       codeBlockConfig: codeBlockConfig,
       blockSpacing: blockSpacing,
       textSelectionConfig: textSelectionConfig,
@@ -145,6 +159,7 @@ extension MarkdownRenderConfig {
   public func withTextContextMenu(value: TextContextMenu?) -> MarkdownRenderConfig {
     MarkdownRenderConfig(
       shouldAnimateText: shouldAnimateText,
+      disableSmartTypography: disableSmartTypography,
       blockQuoteStyle: blockQuoteStyle,
       headingStyle: headingStyle,
       orderedListStyle: orderedListStyle,
@@ -153,6 +168,7 @@ extension MarkdownRenderConfig {
       inlineStyle: inlineStyle,
       textContextMenu: value,
       citationConfig: citationConfig,
+      inlineImageConfig: inlineImageConfig,
       codeBlockConfig: codeBlockConfig,
       blockSpacing: blockSpacing,
       textSelectionConfig: textSelectionConfig,
@@ -164,6 +180,7 @@ extension MarkdownRenderConfig {
   public func withBlockSpacing(value: CGFloat) -> MarkdownRenderConfig {
     MarkdownRenderConfig(
       shouldAnimateText: shouldAnimateText,
+      disableSmartTypography: disableSmartTypography,
       blockQuoteStyle: blockQuoteStyle,
       headingStyle: headingStyle,
       orderedListStyle: orderedListStyle,
@@ -172,6 +189,7 @@ extension MarkdownRenderConfig {
       inlineStyle: inlineStyle,
       textContextMenu: textContextMenu,
       citationConfig: citationConfig,
+      inlineImageConfig: inlineImageConfig,
       codeBlockConfig: codeBlockConfig,
       blockSpacing: value,
       textSelectionConfig: textSelectionConfig,
@@ -183,6 +201,7 @@ extension MarkdownRenderConfig {
   public func withCodeBlockConfig(value: CodeBlockConfig) -> MarkdownRenderConfig {
     MarkdownRenderConfig(
       shouldAnimateText: shouldAnimateText,
+      disableSmartTypography: disableSmartTypography,
       blockQuoteStyle: blockQuoteStyle,
       headingStyle: headingStyle,
       orderedListStyle: orderedListStyle,
@@ -191,6 +210,7 @@ extension MarkdownRenderConfig {
       inlineStyle: inlineStyle,
       textContextMenu: textContextMenu,
       citationConfig: citationConfig,
+      inlineImageConfig: inlineImageConfig,
       codeBlockConfig: value,
       blockSpacing: blockSpacing,
       textSelectionConfig: textSelectionConfig,
@@ -254,6 +274,44 @@ extension MarkdownRenderConfig {
       textSelectionConfig: textSelectionConfig,
       thematicBreakColor: thematicBreakColor,
       imageConfig: value
+    )
+  }
+
+  /// Returns a copy with `citationConfig` replaced.
+  public func withCitationConfig(value: CitationConfig) -> MarkdownRenderConfig {
+    MarkdownRenderConfig(
+      shouldAnimateText: shouldAnimateText,
+      disableSmartTypography: disableSmartTypography,
+      blockQuoteStyle: blockQuoteStyle,
+      headingStyle: headingStyle,
+      orderedListStyle: orderedListStyle,
+      paragraphStyle: paragraphStyle,
+      tableStyle: tableStyle,
+      inlineStyle: inlineStyle,
+      textContextMenu: textContextMenu,
+      citationConfig: value,
+      inlineImageConfig: inlineImageConfig,
+      codeBlockConfig: codeBlockConfig,
+      blockSpacing: blockSpacing
+    )
+  }
+
+  /// Returns a copy with `inlineImageConfig` replaced.
+  public func withInlineImageConfig(value: InlineImageConfig) -> MarkdownRenderConfig {
+    MarkdownRenderConfig(
+      shouldAnimateText: shouldAnimateText,
+      disableSmartTypography: disableSmartTypography,
+      blockQuoteStyle: blockQuoteStyle,
+      headingStyle: headingStyle,
+      orderedListStyle: orderedListStyle,
+      paragraphStyle: paragraphStyle,
+      tableStyle: tableStyle,
+      inlineStyle: inlineStyle,
+      textContextMenu: textContextMenu,
+      citationConfig: citationConfig,
+      inlineImageConfig: value,
+      codeBlockConfig: codeBlockConfig,
+      blockSpacing: blockSpacing
     )
   }
 }

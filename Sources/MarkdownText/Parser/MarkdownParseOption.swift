@@ -12,6 +12,9 @@ public struct MarkdownParseOption {
   /// Specify how to parse latex
   public let latexMatchingRules: [LatexMatching]
 
+  /// Disables cmark's smart-quote/dash substitution during parsing; upstream-escaped literal text can otherwise still be rewritten by it.
+  public let disableSmartTypography: Bool
+
   /// Whether to enable experimental block-level handling of Markdown images.
   ///
   /// When enabled, the parser rewrites paragraphs that contain images so each
@@ -28,14 +31,17 @@ public struct MarkdownParseOption {
   /// - Parameters:
   ///   - speculativeRewrite: See `speculativeRewrite`.
   ///   - latexMatchingRules: See `latexMatchingRules`. Defaults to every supported rule.
+  ///   - disableSmartTypography: See `disableSmartTypography`. Defaults to `false`.
   ///   - imageSupport: See `imageSupport`. Experimental; defaults to `false`.
   public init(
     speculativeRewrite: Bool,
     latexMatchingRules: [LatexMatching] = LatexMatching.allCases,
+    disableSmartTypography: Bool = false,
     imageSupport: Bool = false
   ) {
     self.speculativeRewrite = speculativeRewrite
     self.latexMatchingRules = latexMatchingRules
+    self.disableSmartTypography = disableSmartTypography
     self.imageSupport = imageSupport
   }
 

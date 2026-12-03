@@ -54,7 +54,7 @@ struct TableView: View {
 
   private func headerView(colIdx: Int) -> some View {
     HStack(spacing: 0) {
-      Text(headings[colIdx])
+      Text(config.tableStyle.boldsHeader ? Self.emboldened(headings[colIdx], with: config.tableStyle.textFonts) : headings[colIdx])
         .foregroundStyle(config.tableStyle.headerTextColor)
         .lineLimit(nil)
         .multilineTextAlignment(.leading)
@@ -68,13 +68,27 @@ struct TableView: View {
     .padding(12)
     .id("\(colIdx)-heading")
     .background(config.tableStyle.headerBackgroundColor)
-    .applyHeaderBorder(colIndex: colIdx, colCount: headings.count, color: config.tableStyle.borderColor)
+    .applyHeaderBorder(colIndex: colIdx, colCount: headings.count, color: config.tableStyle.borderColor, columnDividers: config.tableStyle.showsColumnDividers)
+  }
+
+  /// `heading` with every run set in the style's bold face, so a header reads like an
+  /// HTML `th` whatever font the parser assigned it. Unchanged when the style has no bold face.
+  static func emboldened(_ heading: AttributedString, with fonts: TextFonts) -> AttributedString {
+    guard let bold = fonts.bold else { return heading }
+    let mutable = NSMutableAttributedString(heading)
+    mutable.addAttribute(.font, value: bold, range: NSRange(location: 0, length: mutable.length))
+    return AttributedString(mutable)
   }
 
   @ViewBuilder
   var gridView: some View {
     VStack(alignment: .leading, spacing: 0) {
-      TableLayout(columnCount: headings.count, columnMaxWidths: self.actualColumnMaxWidths()) {
+      TableLayout(
+        columnCount: headings.count,
+        columnMaxWidths: self.actualColumnMaxWidths(),
+        // Stretch to the viewport only once its width is known (`scrollWidth` starts at 0).
+        fillWidth: config.tableStyle.stretchesToAvailableWidth ? scrollWidth : 0
+      ) {
         ForEach(0..<headings.count, id: \.self) { colIdx in
           headerView(colIdx: colIdx)
         }
@@ -113,7 +127,7 @@ struct TableView: View {
       .frame(maxHeight: .infinity)
       .padding(12)
       .id("\(colIdx)-\(rowIdx)")
-      .applyCellBorder(colIndex: colIdx, colCount: headings.count, rowIndex: rowIdx, rowCount: numOfRows, color: config.tableStyle.borderColor)
+      .applyCellBorder(colIndex: colIdx, colCount: headings.count, rowIndex: rowIdx, rowCount: numOfRows, color: config.tableStyle.borderColor, columnDividers: config.tableStyle.showsColumnDividers)
     case .text(let attributedString):
       HStack(spacing: 0) {
         Text(attributedString)
@@ -130,13 +144,15 @@ struct TableView: View {
       .frame(maxHeight: .infinity)
       .padding(12)
       .id("\(colIdx)-\(rowIdx)")
-      .applyCellBorder(colIndex: colIdx, colCount: headings.count, rowIndex: rowIdx, rowCount: numOfRows, color: config.tableStyle.borderColor)
+      .applyCellBorder(colIndex: colIdx, colCount: headings.count, rowIndex: rowIdx, rowCount: numOfRows, color: config.tableStyle.borderColor, columnDividers: config.tableStyle.showsColumnDividers)
     }
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      if controller != nil {
+    // Tap-to-expand and the copy/download buttons only exist when the host opts in.
+    let showsActions = controller != nil && config.tableStyle.showsActionButtons
+    return VStack(alignment: .leading, spacing: 0) {
+      if showsActions {
         scrollView.onTapGesture {
           withAnimation(.easeInOut(duration: 0.2)) {
             isExpanded.toggle()
@@ -146,7 +162,7 @@ struct TableView: View {
         scrollView
       }
 
-      if isExpanded {
+      if showsActions && isExpanded {
         HStack(spacing: 0) {
           tableCopyButton
           tableDownloadButton
@@ -164,9 +180,9 @@ struct TableView: View {
         .overlay(
           RoundedRectangle(cornerRadius: 12)
             .inset(by: 0.5)
-            .stroke(config.tableStyle.borderColor, lineWidth: 1)
+            .stroke(config.tableStyle.showsOuterBorder ? config.tableStyle.borderColor : .clear, lineWidth: 1)
         )
-        .cornerRadius(12)
+        .cornerRadius(config.tableStyle.showsOuterBorder ? 12 : 0)
         .onWidthChange { newWidth in
           scrollWidth = newWidth
         }
@@ -237,20 +253,20 @@ struct TableView: View {
 
 extension View {
 
-  func applyHeaderBorder(colIndex: Int, colCount: Int, color: Color) -> some View {
+  func applyHeaderBorder(colIndex: Int, colCount: Int, color: Color, columnDividers: Bool = true) -> some View {
     var edges: [Edge] = [.bottom]
-    if colIndex != colCount - 1 {
+    if columnDividers && colIndex != colCount - 1 {
       edges.append(.trailing)
     }
     return border(width: 1, edges: edges, color: color)
   }
 
-  func applyCellBorder(colIndex: Int, colCount: Int, rowIndex: Int, rowCount: Int, color: Color) -> some View {
+  func applyCellBorder(colIndex: Int, colCount: Int, rowIndex: Int, rowCount: Int, color: Color, columnDividers: Bool = true) -> some View {
     var edges: [Edge] = []
     if rowIndex < rowCount - 1 {
       edges.append(.bottom)
     }
-    if colIndex < colCount - 1 {
+    if columnDividers && colIndex < colCount - 1 {
       edges.append(.trailing)
     }
     return border(width: 1, edges: edges, color: color)
@@ -273,8 +289,24 @@ struct TableLayout: Layout {
 
   let columnCount: Int
   let columnMaxWidths: [CGFloat]
+  /// Viewport width to fill when the table is narrower than it. 0 disables filling, keeping
+  /// the natural content-hugging widths (the table then hugs the left, scrolling if wider).
+  var fillWidth: CGFloat = 0
 
   private let defaultRowHeight: CGFloat = 44
+
+  /// Widths after filling the viewport: when the columns' natural total is narrower than
+  /// `fillWidth`, the remainder is added to the last column (the "value" column of a
+  /// key/value table). A `fillWidth` of 0, or a table already at least that wide, is
+  /// returned unchanged so a wide table still scrolls horizontally.
+  static func filledColumnWidths(_ widths: [CGFloat], fillWidth: CGFloat) -> [CGFloat] {
+    guard let last = widths.indices.last else { return widths }
+    let naturalWidth = widths.reduce(0, +)
+    guard fillWidth > naturalWidth else { return widths }
+    var filled = widths
+    filled[last] += fillWidth - naturalWidth
+    return filled
+  }
 
   func makeCache(subviews: Subviews) -> CacheData {
     guard columnCount > 0 else { return CacheData(columnWidths: [], rowHeights: []) }
@@ -288,6 +320,10 @@ struct TableLayout: Layout {
         columnWidths[col] = min(max(columnWidths[col], size.width), columnMaxWidths[col])
       }
     }
+
+    // Grow the last column so a narrow table fills the viewport instead of leaving the
+    // right side empty; row heights below are then measured against the grown width.
+    columnWidths = Self.filledColumnWidths(columnWidths, fillWidth: fillWidth)
 
     var rowHeights = Array(repeating: CGFloat(0), count: rowCount)
     for row in 0..<rowCount {
@@ -334,8 +370,9 @@ struct TableLayout: Layout {
 
 // MARK: - Helper Functions
 extension TableView {
-  /// Apply typography theming and return themed content for use with ParagraphView
-  private func applyTypographyThemingAndGetContent(_ attributedString: NSAttributedString) -> NSMutableAttributedString {
+  /// Apply typography theming and return themed content for use with ParagraphView.
+  /// Internal rather than `private` so `citationBaselineAdjustment` can be tested directly.
+  func applyTypographyThemingAndGetContent(_ attributedString: NSAttributedString) -> NSMutableAttributedString {
     // Apply typography theming for table cells
     let mutableAttributedString = NSMutableAttributedString(attributedString: attributedString)
     let fullRange = NSRange(location: 0, length: mutableAttributedString.length)
@@ -378,7 +415,7 @@ extension TableView {
     // Apply baseline offset only when we have both citations and non-attachment content
     let shouldApplyBaselineOffset = containsCitationAttachments && containsNonAttachmentContent
     if shouldApplyBaselineOffset {
-      let baselineOffsetValue = Typography.base.mdFont.descender
+      let baselineOffsetValue = Typography.base.mdFont.descender + config.citationConfig.citationBaselineAdjustment
       for range in citationRanges {
         mutableAttributedString.addAttribute(.baselineOffset, value: baselineOffsetValue, range: range)
       }

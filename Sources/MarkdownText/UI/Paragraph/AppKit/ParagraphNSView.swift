@@ -211,12 +211,18 @@ class ParagraphNSView: NSTextView {
   private func generateAccessibilityContent(from attributedString: NSAttributedString) -> (label: String?, actions: [() -> Void])? {
     var labelComponents: [String] = []
     var hasAttachments = false
+    // Nothing to enumerate in an empty paragraph; never index into a zero-length string.
+    guard attributedString.length > 0 else { return nil }
     let fullRange = NSRange(location: 0, length: attributedString.length)
 
     attributedString.enumerateAttributes(in: fullRange, options: []) { attrs, range, _ in
       if let attachment = attrs[.attachment] as? InlineCitationAttachment,
          let citationData = attachment.citationData {
         labelComponents.append(citationData.accessibilityLabel)
+        hasAttachments = true
+      } else if let image = attrs[.attachment] as? InlineImageAttachment {
+        // An inline image reads as its alt text, or not at all: never as the attachment glyph.
+        if !image.altText.isEmpty { labelComponents.append(image.altText) }
         hasAttachments = true
       } else {
         let text = attributedString.attributedSubstring(from: range).string

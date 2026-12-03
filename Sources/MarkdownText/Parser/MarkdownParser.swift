@@ -32,10 +32,12 @@ extension MarkdownParser {
   ///   - config: Render configuration applied when building the renderable.
   /// - Returns: A `RenderableDocument` built from the parsed `Document`.
   public func parse(text: String, config: MarkdownRenderConfig) async -> RenderableDocument {
-    let document = await parse(
-      text: text,
-      option: .init(speculativeRewrite: false, imageSupport: config.imageConfig.enabled)
-    ).document
+    let option = MarkdownParseOption(
+      speculativeRewrite: false,
+      disableSmartTypography: config.disableSmartTypography,
+      imageSupport: config.imageConfig.enabled
+    )
+    let document = await parse(text: text, option: option).document
     return await RenderableDocument(document: document, config: config)
   }
 }

@@ -120,10 +120,11 @@ extension Markdown.Link: InlineConvertible {
       return NSMutableAttributedString(string: "")
     } else {
       // Is a real link, provided as markdown
+      let style = config.inlineStyle.linkRunStyle(for: url)
       container[.link] = url
-      container[.font] = config.inlineStyle.linkTextFont
-      container[.foregroundColor] = MDColor(config.inlineStyle.linkTextColor)
-      container[.underlineStyle] = config.inlineStyle.linkUnderlineStyle.rawValue
+      container[.font] = style.font
+      container[.foregroundColor] = MDColor(style.color)
+      container[.underlineStyle] = style.underlineStyle.rawValue
       return buildAttributedString()
     }
   }
@@ -178,11 +179,22 @@ extension Markdown.InlineCode: InlineConvertible {
       }
     }
     var container = attributeContainer
-    container[.font] = config.inlineStyle.codeTextFont
-    container[.foregroundColor] = MDColor(config.inlineStyle.codeTextColor)
-    container[.backgroundColor] = MDColor(config.inlineStyle.codeBackgroundColor)
+    let style = config.inlineStyle
+    container[.font] = style.codeTextFont
+    container[.foregroundColor] = MDColor(style.codeTextColor)
+    if style.drawsCodeChip {
+      // A rounded/bordered chip is painted behind the run by the paragraph view; the
+      // square TextKit background would show at the chip's corners, so it is not set.
+      container[.inlineCodeChip] = InlineCodeChipAttribute(
+        fillColor: MDColor(style.codeBackgroundColor),
+        borderColor: MDColor(style.codeBorderColor),
+        cornerRadius: style.codeCornerRadius
+      )
+    } else {
+      container[.backgroundColor] = MDColor(style.codeBackgroundColor)
+    }
     container[.underlineStyle] =  NSUnderlineStyle.patternDot.rawValue
-    container[.underlineColor] = MDColor(config.inlineStyle.codeUnderlineColor)
+    container[.underlineColor] = MDColor(style.codeUnderlineColor)
     return NSMutableAttributedString(string: codeContent).mergingAttributes(container)
   }
 }

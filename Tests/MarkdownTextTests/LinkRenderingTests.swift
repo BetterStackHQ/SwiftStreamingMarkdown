@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import SwiftUI
 @testable import SwiftStreamingMarkdown
 import XCTest
 
@@ -63,5 +64,47 @@ final class LinkRenderingTests: XCTestCase {
       content.attribute(.underlineStyle, at: $0, effectiveRange: nil) as? NSNumber
     }
     XCTAssertEqual(underline?.intValue, NSUnderlineStyle.single.rawValue)
+  }
+}
+
+final class LinkSchemeStyleTests: XCTestCase {
+
+  private let parser = MarkdownParserImpl()
+
+  /// A scheme registered in `linkSchemeStyles` renders with its own font/colour/underline
+  /// while every other link keeps the shared `linkText*` slots — so a host can style an
+  /// inert `mention://` link apart from a real `https` link in the same paragraph.
+  func test_linkSchemeStyles_overrideOnlyTheRegisteredScheme() async {
+    let base = MarkdownRenderConfig.default.inlineStyle
+    let mentionFont = MDFont.boldSystemFont(ofSize: 15)
+    let inline = MarkdownRenderConfig.MarkdownInlineTextStyle(
+      boldTextColor: base.boldTextColor,
+      linkTextFont: base.linkTextFont,
+      linkTextColor: .blue,
+      linkUnderlineStyle: .single,
+      codeTextFont: base.codeTextFont,
+      codeTextColor: base.codeTextColor,
+      codeBackgroundColor: base.codeBackgroundColor,
+      codeUnderlineColor: base.codeUnderlineColor,
+      linkSchemeStyles: ["mention": .init(font: mentionFont, color: .red, underlineStyle: [])]
+    )
+    let config = MarkdownRenderConfig.default.withInlineStyle(value: inline)
+
+    let document = await parser.parse(text: "[@Jane](mention://42) see [docs](https://example.com)")
+    let renderables = document.convert(with: config)
+    guard case .paragraph(_, let content) = renderables.first else {
+      return XCTFail("Expected a single paragraph")
+    }
+    let text = content.string as NSString
+
+    let mention = content.attributes(at: text.range(of: "@Jane").location, effectiveRange: nil)
+    XCTAssertEqual(mention[.font] as? MDFont, mentionFont)
+    XCTAssertEqual(mention[.foregroundColor] as? MDColor, MDColor(Color.red))
+    XCTAssertEqual((mention[.underlineStyle] as? NSNumber)?.intValue, 0)
+
+    let link = content.attributes(at: text.range(of: "docs").location, effectiveRange: nil)
+    XCTAssertEqual(link[.font] as? MDFont, base.linkTextFont)
+    XCTAssertEqual(link[.foregroundColor] as? MDColor, MDColor(Color.blue))
+    XCTAssertEqual((link[.underlineStyle] as? NSNumber)?.intValue, NSUnderlineStyle.single.rawValue)
   }
 }
