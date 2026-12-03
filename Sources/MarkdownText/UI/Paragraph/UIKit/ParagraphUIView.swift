@@ -27,6 +27,29 @@ class ParagraphUIView: UITextView {
   private(set) var lineSpacing: CGFloat?
   /// The selection before the latest change (merged prose keeps selections in one block).
   fileprivate var lastSelection: NSRange?
+  /// One VoiceOver element per block while this view draws merged prose. Served through the
+  /// container methods below: `UITextView` answers those itself, ignoring `accessibilityElements`.
+  private var proseElements: [ProseBlockAccessibilityElement]?
+
+  override var accessibilityElements: [Any]? {
+    get { proseElements ?? super.accessibilityElements }
+    set { super.accessibilityElements = newValue }
+  }
+
+  override func accessibilityElementCount() -> Int {
+    proseElements?.count ?? super.accessibilityElementCount()
+  }
+
+  override func accessibilityElement(at index: Int) -> Any? {
+    guard let proseElements else { return super.accessibilityElement(at: index) }
+    return proseElements.indices.contains(index) ? proseElements[index] : nil
+  }
+
+  override func index(ofAccessibilityElement element: Any) -> Int {
+    guard let proseElements else { return super.index(ofAccessibilityElement: element) }
+    return proseElements.firstIndex { $0 === element as AnyObject } ?? NSNotFound
+  }
+
   /// The text view's own accessibility settings, kept while it draws merged prose.
   private var accessibilityDefaults: (isElement: Bool, traits: UIAccessibilityTraits)?
   /// Whether this view draws merged prose (`ProseFlowView`): several blocks in one text.
@@ -453,7 +476,7 @@ class ParagraphUIView: UITextView {
     isAccessibilityElement = false
     accessibilityLabel = nil
     accessibilityCustomActions = nil
-    accessibilityElements = ProseBlocks.ranges(in: text).map { range in
+    proseElements = ProseBlocks.ranges(in: text).map { range in
       let element = ProseBlockAccessibilityElement(accessibilityContainer: self)
       element.range = range
       let block = text.attributedSubstring(from: range)
@@ -535,9 +558,9 @@ class ParagraphUIView: UITextView {
       configureProseAccessibility(for: attributedString)
       return
     }
-    if let defaults = accessibilityDefaults, accessibilityElements != nil {
+    if let defaults = accessibilityDefaults, proseElements != nil {
       // A reused view that drew merged prose before: back to the text view's own defaults.
-      accessibilityElements = nil
+      proseElements = nil
       isAccessibilityElement = defaults.isElement
       accessibilityTraits = defaults.traits
     }
