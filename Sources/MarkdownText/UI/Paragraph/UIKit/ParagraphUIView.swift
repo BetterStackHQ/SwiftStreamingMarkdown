@@ -122,7 +122,7 @@ class ParagraphUIView: UITextView {
           textStorage.attribute(.proseBaseSpacing, at: 0, effectiveRange: nil) != nil else { return }
     proseRoundingWidth = width
     let usable = width - textContainerInset.left - textContainerInset.right - 2 * textContainer.lineFragmentPadding
-    let result = ProseBlockRounding.apply(to: textStorage, width: usable)
+    let result = ProseBlockRounding.apply(to: textStorage, width: usable, scale: traitCollection.displayScale)
     let insets = UIEdgeInsets(top: result.top, left: textContainerInset.left, bottom: result.bottom, right: textContainerInset.right)
     let insetsChanged = insets != textContainerInset
     if insetsChanged {

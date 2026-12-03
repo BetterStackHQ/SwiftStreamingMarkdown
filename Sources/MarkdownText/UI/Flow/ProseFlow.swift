@@ -504,19 +504,26 @@ enum ProseBlockRounding {
     var bottom: CGFloat = 0
   }
 
-  /// Updates the gaps for `width`.
+  /// Updates the gaps for `width`. Each block's text lands where its own view's text did:
+  /// SwiftUI stacks the views at exact positions and snaps each to the screen's pixel grid
+  /// (`scale` pixels per point), so a block starts at that snapped position here too.
   @discardableResult
-  static func apply(to storage: NSMutableAttributedString, width: CGFloat) -> Result {
+  static func apply(to storage: NSMutableAttributedString, width: CGFloat, scale: CGFloat) -> Result {
     var result = Result()
     guard width > 0, width.isFinite, storage.length > 0 else { return result }
-    var carry: CGFloat?
+    let scale = scale > 0 ? scale : 1
+    func snapped(_ y: CGFloat) -> CGFloat { (y * scale).rounded() / scale }
     var changed = false
-    var below: CGFloat = 0
+    // Where the previous block's own view would have ended (`exactEnd`), and where its text
+    // ends here (`mergedEnd`); nil before the first block or after a block without gaps.
+    var exactEnd: CGFloat?
+    var mergedEnd: CGFloat = 0
+    var end: CGFloat = 0
     storage.beginEditing()
     for block in ProseBlocks.ranges(in: storage) {
       guard let base = storage.attribute(.proseBaseSpacing, at: block.location, effectiveRange: nil) as? CGFloat,
             let style = storage.attribute(.paragraphStyle, at: block.location, effectiveRange: nil) as? NSParagraphStyle else {
-        carry = nil
+        exactEnd = nil
         continue
       }
       // A list row centres its marker on the item's first line; a marker taller than that
@@ -525,8 +532,19 @@ enum ProseBlockRounding {
       let lineHalf = marker.map { $0.lineFont.lineHeight / 2 } ?? 0
       let markerHalf = (marker?.height ?? 0) / 2
       let above = max(0, markerHalf - lineHalf)
-      if block.location == 0 { result.top = above }
-      let spacing = base + (carry ?? 0) + (block.location == 0 ? 0 : above)
+      let exactTop: CGFloat
+      let spacing: CGFloat
+      if block.location == 0 {
+        exactTop = above
+        result.top = snapped(above)
+        spacing = 0
+      } else if let previous = exactEnd {
+        exactTop = previous + base + above
+        spacing = max(0, snapped(exactTop) - mergedEnd)
+      } else {
+        exactTop = mergedEnd + base + above
+        spacing = base + above
+      }
       let first = (storage.string as NSString).paragraphRange(for: NSRange(location: block.location, length: 0))
       let firstInBlock = NSIntersectionRange(first, block)
       if abs(style.paragraphSpacingBefore - spacing) > 0.001 {
@@ -542,12 +560,15 @@ enum ProseBlockRounding {
       alone.addAttribute(.paragraphStyle, value: firstStyle, range: NSRange(location: 0, length: firstInBlock.length))
       let height = ProseBlockMeasurer.height(of: alone, width: width)
       let rounded = height.rounded(.up)
-      below = max(0, lineHalf + markerHalf - rounded)
-      carry = rounded - height + below
+      let below = max(0, lineHalf + markerHalf - rounded)
+      let mergedTop = block.location == 0 ? result.top : mergedEnd + spacing
+      mergedEnd = mergedTop + height
+      exactEnd = exactTop + rounded + below
+      end = exactTop + rounded + below
     }
     storage.endEditing()
     result.changed = changed
-    result.bottom = below
+    result.bottom = max(0, end - mergedEnd)
     return result
   }
 }
