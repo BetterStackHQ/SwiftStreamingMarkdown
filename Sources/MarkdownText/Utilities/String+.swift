@@ -34,15 +34,17 @@ extension String {
       ), citationLabel)
   }
 
-  static func markdownList(length: String) -> String {
+  static func markdownListItem(length: Int, index: Int, item: String) -> String {
     return String(format:
       NSLocalizedString(
-        "markdown_list",
+        "markdown_list_item",
         bundle: .module,
-        value: "List with %@ items",
-        comment: "Description for a list with some items"
+        value: "List with %1$d items, item %2$d: %3$@",
+        comment: "Accessibility label describing a list item's position, the list length, and the item's text"
       ),
-      length)
+      length,
+      index,
+      item)
   }
 
   static let taskListItemChecked = NSLocalizedString(
@@ -71,6 +73,34 @@ extension String {
     bundle: .module,
     value: "Copied",
     comment: "Button label shown after a code block has been copied to clipboard"
+  )
+
+  static let selectMoreTextLabel = NSLocalizedString(
+    "select_more_text",
+    bundle: .module,
+    value: "Select more text",
+    comment: "Edit-menu action and modal title for selecting the full document text"
+  )
+
+  static let textSelectionCloseLabel = NSLocalizedString(
+    "a11y_text_selection_close",
+    bundle: .module,
+    value: "Close",
+    comment: "Accessibility label for the button that dismisses the text selection modal"
+  )
+
+  static let imageLabel = NSLocalizedString(
+    "a11y_image",
+    bundle: .module,
+    value: "Image",
+    comment: "Accessibility label for a block image that has no alt text"
+  )
+
+  static let imageViewerCloseLabel = NSLocalizedString(
+    "a11y_image_viewer_close",
+    bundle: .module,
+    value: "Close",
+    comment: "Accessibility label for the button that dismisses the fullscreen image viewer"
   )
 
 }

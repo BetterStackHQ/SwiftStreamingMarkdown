@@ -53,6 +53,10 @@ enum SampleMarkdownTheme: String, CaseIterable, Identifiable {
     resolvedConfig(for: demonstration)
       .withTextContextMenu(value: demonstration.customContextMenu)
       .withShouldAnimateText(value: isStreaming)
+      .withImageConfig(ImageConfig(
+        enabled: true,
+        allowedImageTypes: [.remote(allowedDomains: ["markdownguide.org"]), .assetCatalog, .bundledResource]
+      ))
   }
 
   private func resolvedTheme(for demonstration: Demonstration) -> SampleMarkdownTheme {
@@ -130,7 +134,9 @@ enum SampleMarkdownTheme: String, CaseIterable, Identifiable {
         textColor: palette.foreground,
         backgroundColor: palette.softAccent
       ),
-      codeBlockConfig: .init(theme: palette.codeBlockTheme, backgroundColor: palette.codeBlockBackground)
+      codeBlockConfig: .init(theme: palette.codeBlockTheme, backgroundColor: palette.codeBlockBackground),
+      textSelectionConfig: .init(backgroundColor: palette.background),
+      thematicBreakColor: palette.border
     )
   }
 }
