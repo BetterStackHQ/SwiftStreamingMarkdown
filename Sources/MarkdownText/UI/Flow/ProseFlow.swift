@@ -372,28 +372,52 @@ struct ProseFlowView: View {
 }
 
 /// Builds each segment's text once per document and config: SwiftUI evaluates `body` often,
-/// and the text is compared by value on every update.
+/// and the text is compared by value on every update. An entry is reused only for the very same
+/// parsed blocks (the same text objects, held by the entry) and an equal config.
 @MainActor
 final class ProseFlowCache {
   static let shared = ProseFlowCache()
-  private let cache = NSCache<NSString, NSMutableAttributedString>()
+
+  private final class Entry {
+    let sources: [NSAttributedString]
+    let config: MarkdownRenderConfig
+    let text: NSMutableAttributedString
+    init(sources: [NSAttributedString], config: MarkdownRenderConfig, text: NSMutableAttributedString) {
+      self.sources = sources
+      self.config = config
+      self.text = text
+    }
+  }
+
+  private let cache = NSCache<NSString, Entry>()
+
+  init() {
+    cache.countLimit = 500
+  }
 
   func text(for blocks: [MarkdownRenderable], config: MarkdownRenderConfig) -> NSMutableAttributedString {
-    var hasher = Hasher()
-    hasher.combine(config)
-    for block in blocks { hasher.combine(block.id) }
-    let key = "\(hasher.finalize())-\(blocks.count)-\(ObjectIdentifier(blocks.first.map(Self.storage) ?? NSObject()).hashValue)" as NSString
-    if let cached = cache.object(forKey: key) { return cached }
+    let sources = Self.sources(of: blocks)
+    let key = blocks.map(\.id).joined(separator: "|") as NSString
+    if let entry = cache.object(forKey: key), entry.config == config, entry.sources.count == sources.count,
+       zip(entry.sources, sources).allSatisfy({ $0 === $1 }) {
+      return entry.text
+    }
     let text = ProseFlowBuilder.build(blocks, config: config)
-    cache.setObject(text, forKey: key)
+    cache.setObject(Entry(sources: sources, config: config, text: text), forKey: key)
     return text
   }
 
-  /// Identity of the block's text storage, so a re-parse with the same ids builds again.
-  private static func storage(_ block: MarkdownRenderable) -> AnyObject {
-    switch block {
-    case .paragraph(_, let content), .heading(_, _, let content): return content
-    default: return NSObject()
+  /// Every text object the blocks are built from, in order.
+  private static func sources(of blocks: [MarkdownRenderable]) -> [NSAttributedString] {
+    blocks.flatMap { block -> [NSAttributedString] in
+      switch block {
+      case .paragraph(_, let content), .heading(_, _, let content):
+        return [content]
+      case .orderedList(_, let items, _), .unorderedList(_, let items, _):
+        return items.flatMap { sources(of: $0.children) }
+      default:
+        return []
+      }
     }
   }
 }
