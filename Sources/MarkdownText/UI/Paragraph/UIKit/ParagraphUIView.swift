@@ -50,8 +50,11 @@ class ParagraphUIView: UITextView {
     return proseElements.firstIndex { $0 === element as AnyObject } ?? NSNotFound
   }
 
-  /// The text view's own accessibility settings, kept while it draws merged prose.
-  private var accessibilityDefaults: (isElement: Bool, traits: UIAccessibilityTraits)?
+  /// Merged prose is a container of block elements; any other text is the text view's own call.
+  override var isAccessibilityElement: Bool {
+    get { proseElements == nil ? super.isAccessibilityElement : false }
+    set { super.isAccessibilityElement = newValue }
+  }
   /// Whether this view draws merged prose (`ProseFlowView`): several blocks in one text.
   var isProse: Bool {
     let text: NSAttributedString = attributedText
@@ -470,10 +473,6 @@ class ParagraphUIView: UITextView {
   /// element per block with that block's label, its list item label, heading trait and
   /// citation actions.
   private func configureProseAccessibility(for text: NSAttributedString) {
-    if accessibilityDefaults == nil {
-      accessibilityDefaults = (isAccessibilityElement, accessibilityTraits)
-    }
-    isAccessibilityElement = false
     accessibilityLabel = nil
     accessibilityCustomActions = nil
     proseElements = ProseBlocks.ranges(in: text).map { range in
@@ -558,12 +557,8 @@ class ParagraphUIView: UITextView {
       configureProseAccessibility(for: attributedString)
       return
     }
-    if let defaults = accessibilityDefaults, proseElements != nil {
-      // A reused view that drew merged prose before: back to the text view's own defaults.
-      proseElements = nil
-      isAccessibilityElement = defaults.isElement
-      accessibilityTraits = defaults.traits
-    }
+    // A reused view that drew merged prose before reads as a text view again.
+    proseElements = nil
     // Generate the full accessibility content directly
     if let accessibilityContent = generateAccessibilityContent(from: attributedString) {
       // We have citations, use the generated content
