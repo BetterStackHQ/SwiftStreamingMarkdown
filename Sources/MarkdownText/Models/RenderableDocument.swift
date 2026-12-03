@@ -148,3 +148,40 @@ extension MarkdownListItem {
     return self.children.flatMap { $0.extractAttributedStrings() }
   }
 }
+
+extension RenderableDocument {
+  /// Draw every citation chip's bitmaps now, on the main actor, so layout (which SwiftUI may
+  /// run off the main thread) only reads finished images. Call before publishing the document
+  /// to a view. Cheap to repeat: each chip draws once.
+  @MainActor
+  func prepareAttachmentsForDisplay() {
+    for renderable in renderables { renderable.prepareAttachmentsForDisplay() }
+  }
+}
+
+extension MarkdownRenderable {
+  @MainActor
+  fileprivate func prepareAttachmentsForDisplay() {
+    switch self {
+    case .paragraph(_, let content), .heading(_, _, let content):
+      Self.prepareAttachments(in: content)
+    case .orderedList(_, let items, _), .unorderedList(_, let items, _):
+      for item in items {
+        for child in item.children { child.prepareAttachmentsForDisplay() }
+      }
+    case .table(_, let headers, let rows, _):
+      headers.forEach(Self.prepareAttachments(in:))
+      rows.forEach { $0.forEach(Self.prepareAttachments(in:)) }
+    case .latex, .codeBlock, .thematicBreak, .blockQuote, .image:
+      // No attributed text that can hold a chip (block quotes keep plain strings).
+      break
+    }
+  }
+
+  @MainActor
+  private static func prepareAttachments(in text: NSAttributedString) {
+    text.enumerateAttribute(.attachment, in: NSRange(location: 0, length: text.length)) { value, _, _ in
+      (value as? InlineCitationAttachment)?.prepareForDisplay()
+    }
+  }
+}
