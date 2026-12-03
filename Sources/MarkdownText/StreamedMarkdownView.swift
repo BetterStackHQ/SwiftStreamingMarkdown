@@ -90,6 +90,7 @@ final class StreamedMarkdownController: ObservableObject {
         let renderable = await self.parser.parse(text: text, config: self.config)
         if Task.isCancelled { return }
         await MainActor.run {
+          renderable.prepareAttachmentsForDisplay()
           self.markdownToRender = renderable
         }
       }

@@ -18,12 +18,15 @@ import UniformTypeIdentifiers
 /// none of that drawing may happen off the main actor. The attachment is *built* on the
 /// parser's background executor during `document.convert(...)`, so `init` stores only value
 /// styling and the (`@MainActor`) host icon closure and creates **no** `UIImage`/`UIColor`
-/// and does **no** TextKit work. The light/dark preview bitmaps are rendered lazily the
-/// first time TextKit asks for the image (`image` getter → `image(forBounds:…)`), which
-/// happens on the main thread during layout, and then memoized. This confines every
-/// `UIGraphicsImageRenderer` / `NSString.draw` / `UIImage` create-and-release to the main
-/// actor and fixes the over-release crash that came from rasterizing on the cooperative
-/// pool (ios-app #429). See `renderPreviewsIfNeeded()`.
+/// and does **no** TextKit work (drawing on the cooperative pool caused the over-release
+/// crash in ios-app #429).
+///
+/// The light/dark bitmaps are drawn by `prepareForDisplay()` on the main actor *before* the
+/// document reaches any view (`RenderableDocument.prepareAttachmentsForDisplay()`, called
+/// where `MarkdownView` and `StreamedMarkdownView` publish a parse). Layout only reads them.
+/// SwiftUI can run layout on a background thread, and drawing lazily from the `image` getter
+/// there trapped on a main-queue assertion (iOS app crash 7239187e); the getter therefore
+/// never draws off the main thread and never asserts.
 final class InlineCitationAttachment: NSTextAttachment {
   /// The decoded citation data - available immediately without JSON parsing
   private(set) var citationData: InlineAttachmentData?
@@ -64,7 +67,7 @@ final class InlineCitationAttachment: NSTextAttachment {
   #if canImport(UIKit)
   override var image: UIImage? {
     get {
-      renderPreviewsIfNeeded()
+      renderPreviewsIfOnMain()
       if let assignedImage { return assignedImage }
       let app = AppAppearance.$current.read({ $0 })
       switch app {
@@ -77,7 +80,7 @@ final class InlineCitationAttachment: NSTextAttachment {
   #elseif canImport(AppKit)
   override var image: NSImage? {
     get {
-      renderPreviewsIfNeeded()
+      renderPreviewsIfOnMain()
       if let assignedImage { return assignedImage }
       let app = AppAppearance.$current.read({ $0 })
       switch app {
@@ -90,8 +93,8 @@ final class InlineCitationAttachment: NSTextAttachment {
   #endif
 
   /// TextKit's per-fragment image lookup. Overridden so both TextKit 1 and TextKit 2 route
-  /// through the lazy main-thread rasterization above (the default implementation returns
-  /// `self.image`, but we make the dependency explicit).
+  /// through the getter above (the default implementation returns `self.image`, but we make
+  /// the dependency explicit).
   override func image(
     forBounds imageBounds: CGRect,
     textContainer: NSTextContainer?,
@@ -102,7 +105,7 @@ final class InlineCitationAttachment: NSTextAttachment {
 
   /// Called during markdown parsing (background executor). Stores only value styling and the
   /// host icon closure - no UIKit/TextKit object is created here. The preview bitmaps are
-  /// rendered lazily on the main thread; see `renderPreviewsIfNeeded()`.
+  /// drawn on the main actor by `prepareForDisplay()`.
   init(payload: Data, citationConfig: MarkdownRenderConfig.CitationConfig) {
     let decoded = try? JSONDecoder().decode(InlineAttachmentData.self, from: payload)
     let citationData = (decoded?.type == .citation) ? decoded : nil
@@ -131,35 +134,39 @@ final class InlineCitationAttachment: NSTextAttachment {
 
   // MARK: - Preview Image Rendering
 
-  /// Render the light/dark preview bitmaps on the main thread, once. Every UIKit/TextKit
-  /// object (the host icon, the tinted copy, the `UIGraphicsImageRenderer` output) is created
-  /// and released here, on the main actor, so nothing crosses the cooperative pool. The
-  /// `dispatchPrecondition` makes the contract enforceable in tests and loud in debug; the
-  /// getter that calls this is only ever hit during main-thread TextKit layout.
-  private func renderPreviewsIfNeeded() {
+  /// Draw the light/dark preview bitmaps, once. Every UIKit/TextKit object (the host icon,
+  /// the tinted copy, the `UIGraphicsImageRenderer` output) is created and released here, on
+  /// the main actor, so nothing crosses the cooperative pool. Called for every chip of a
+  /// document before the document is published to a view, so layout finds them drawn.
+  @MainActor
+  func prepareForDisplay() {
     guard !didRenderPreviews else { return }
-    dispatchPrecondition(condition: .onQueue(.main))
     didRenderPreviews = true
 
     guard let title = citationData?.title else { return }
 
-    // We are on the main queue (asserted above); adopt main-actor isolation so the
-    // `@MainActor` host closure can be invoked and main-actor caches read safely.
-    MainActor.assumeIsolated {
-      let resolvedIcon = citationData.flatMap { citationImageProvider?($0.url.absoluteString) }
-      self.icon = resolvedIcon
+    let resolvedIcon = citationData.flatMap { citationImageProvider?($0.url.absoluteString) }
+    self.icon = resolvedIcon
 
-      self.lightPreviewImage = Self.renderCitationImage(
-        title: title, font: self.font, icon: resolvedIcon,
-        textColor: MDColor(self.textColor), backgroundColor: MDColor(self.backgroundColor),
-        appearance: .light
-      )
-      self.darkPreviewImage = Self.renderCitationImage(
-        title: title, font: self.font, icon: resolvedIcon,
-        textColor: MDColor(self.textColor), backgroundColor: MDColor(self.backgroundColor),
-        appearance: .dark
-      )
-    }
+    self.lightPreviewImage = Self.renderCitationImage(
+      title: title, font: self.font, icon: resolvedIcon,
+      textColor: MDColor(self.textColor), backgroundColor: MDColor(self.backgroundColor),
+      appearance: .light
+    )
+    self.darkPreviewImage = Self.renderCitationImage(
+      title: title, font: self.font, icon: resolvedIcon,
+      textColor: MDColor(self.textColor), backgroundColor: MDColor(self.backgroundColor),
+      appearance: .dark
+    )
+  }
+
+  /// The getter's safety net for a chip that was never prepared (a host that builds a
+  /// `DocumentView` from a document it didn't prepare): draw it now if this is the main
+  /// thread, otherwise draw nothing and let the chip show empty for this layout pass.
+  /// Never traps: layout may legitimately run off the main thread.
+  private func renderPreviewsIfOnMain() {
+    guard !didRenderPreviews, Thread.isMainThread else { return }
+    MainActor.assumeIsolated { prepareForDisplay() }
   }
 
   @MainActor

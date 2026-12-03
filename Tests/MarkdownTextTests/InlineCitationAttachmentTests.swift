@@ -187,8 +187,8 @@ struct InlineCitationAttachmentTests {
     #expect(attachment?.icon == nil, "no icon is resolved before the first main-thread draw")
   }
 
-  /// The rasterization is deferred to first image access, which TextKit performs on the
-  /// main thread during layout — and the host icon closure runs there, on the main thread.
+  /// A chip nobody prepared, read on the main thread, still draws (the safety net for hosts
+  /// that build a `DocumentView` themselves), and the host icon closure runs on main.
   @Test("Reading the image resolves the icon on the main thread")
   func readingImageRasterizesOnMain() {
     let recorder = ThreadRecorder()
@@ -208,6 +208,77 @@ struct InlineCitationAttachmentTests {
     #expect(recorder.ranOnMain == true, "the host icon closure must run on the main thread")
   }
 
+  /// SwiftUI can run layout on a background thread. The chip's image getter used to draw
+  /// there behind a main-queue assertion and trapped (iOS app crash 7239187e). Reading an
+  /// unprepared chip off the main thread must return no image, draw nothing, and not trap.
+  @Test("Reading an unprepared chip off the main thread draws nothing and does not trap")
+  func readingUnpreparedOffMainDoesNotTrap() async {
+    let recorder = ThreadRecorder()
+    guard let data = makeCitationData(),
+          let attachment = InlineCitationAttachment(
+            citationData: data,
+            citationConfig: makeConfig(citationImage: { _ in recorder.record(); return nil })
+          ) else {
+      Issue.record("Failed to build a citation attachment")
+      return
+    }
+    let box = UncheckedBox(attachment)
+
+    let hadImage = await Task.detached { box.value.image != nil }.value
+
+    #expect(hadImage == false)
+    #expect(recorder.callCount == 0, "nothing is drawn off the main thread")
+  }
+
+  /// The fix: every chip of a parsed document is drawn on the main actor before the document
+  /// is published, so a later layout pass (on any thread) only reads finished bitmaps. Covers
+  /// chips in a paragraph, a list item and a table cell.
+  @Test("Preparing a parsed document draws every chip, so off-main layout reads finished images")
+  func preparedDocumentChipsReadOffMain() async {
+    let recorder = ThreadRecorder()
+    let chip = { (title: String) in
+      "[9F742443](http://example.com?citationMarker=9F742443&citationTitle=\(title)&citationA11yValue=\(title))"
+    }
+    let text = """
+    Prose with \(chip("ESPN")) inline.
+
+    - A list item with \(chip("NFL"))
+
+    | Source | Link |
+    | --- | --- |
+    | Sports | \(chip("BBC")) |
+    """
+    let config = MarkdownRenderConfig(
+      citationConfig: makeConfig(citationImage: { _ in recorder.record(); return nil })
+    )
+    let document = await MarkdownParserImpl().parse(text: text, config: config)
+    let chips = UncheckedBox(document.citationAttachments)
+    #expect(chips.value.count == 3, "one chip each in the paragraph, the list item and the table")
+    #expect(recorder.callCount == 0, "parsing draws nothing")
+
+    document.prepareAttachmentsForDisplay()
+    #expect(recorder.callCount == 3, "each chip is drawn once, on the main actor")
+    #expect(recorder.ranOnMain == true)
+
+    let imagesOffMain = await Task.detached { chips.value.map { $0.image != nil } }.value
+    #expect(imagesOffMain == [true, true, true])
+    #expect(recorder.callCount == 3, "reading after preparing draws nothing more")
+  }
+
+  /// `MarkdownView`'s controller prepares the chips in the same main-actor step that
+  /// publishes the parse, so the view never receives an unprepared chip.
+  @Test("MarkdownView publishes a parse with its chips already drawn")
+  func markdownViewPublishesPreparedChips() async {
+    let config = MarkdownRenderConfig(citationConfig: makeConfig())
+    let controller = MarkdownViewController(config: config)
+    await controller.parse(text: "See [9F742443](http://example.com?citationMarker=9F742443&citationTitle=ESPN&citationA11yValue=ESPN).")
+
+    let chips = UncheckedBox(controller.renderable?.citationAttachments ?? [])
+    #expect(chips.value.count == 1)
+    let imagesOffMain = await Task.detached { chips.value.map { $0.image != nil } }.value
+    #expect(imagesOffMain == [true])
+  }
+
   // MARK: - citationBaselineAdjustment
 
   @Test("citationBaselineAdjustment defaults to zero")
@@ -224,6 +295,43 @@ struct InlineCitationAttachmentTests {
       citationBaselineAdjustment: -3
     )
     #expect(base != adjusted)
+  }
+}
+
+/// Carries a non-Sendable test object into a detached task, standing in for SwiftUI handing
+/// a view's text to a background layout pass.
+private struct UncheckedBox<Value>: @unchecked Sendable {
+  let value: Value
+  init(_ value: Value) { self.value = value }
+}
+
+private extension RenderableDocument {
+  /// Every citation chip in the document, in reading order.
+  var citationAttachments: [InlineCitationAttachment] {
+    renderables.flatMap(\.citationAttachments)
+  }
+}
+
+private extension MarkdownRenderable {
+  var citationAttachments: [InlineCitationAttachment] {
+    switch self {
+    case .paragraph(_, let content), .heading(_, _, let content):
+      return Self.attachments(in: content)
+    case .orderedList(_, let items, _), .unorderedList(_, let items, _):
+      return items.flatMap { $0.children.flatMap(\.citationAttachments) }
+    case .table(_, let headers, let rows, _):
+      return (headers + rows.flatMap { $0 }).flatMap(Self.attachments(in:))
+    default:
+      return []
+    }
+  }
+
+  static func attachments(in text: NSAttributedString) -> [InlineCitationAttachment] {
+    var found: [InlineCitationAttachment] = []
+    text.enumerateAttribute(.attachment, in: NSRange(location: 0, length: text.length)) { value, _, _ in
+      if let chip = value as? InlineCitationAttachment { found.append(chip) }
+    }
+    return found
   }
 }
 #endif
