@@ -558,19 +558,10 @@ enum ProseBlockRounding {
 /// settings as `ParagraphUIView`, so merged blocks land exactly where their views did.
 @MainActor
 enum ProseBlockMeasurer {
-  private static let textView: UITextView = {
-    let view = UITextView(frame: .zero, textContainer: nil)
-    view.isEditable = false
-    view.isScrollEnabled = false
-    view.textContainerInset = .zero
-    view.textContainer.lineFragmentPadding = 0
-    view.textContainer.lineBreakMode = .byWordWrapping
-    return view
-  }()
 
   static func height(of text: NSAttributedString, width: CGFloat) -> CGFloat {
-    textView.attributedText = text
-    return textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+    text.boundingRect(with: CGSize(width: width, height: .greatestFiniteMagnitude),
+                      options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil).height
   }
 }
 
