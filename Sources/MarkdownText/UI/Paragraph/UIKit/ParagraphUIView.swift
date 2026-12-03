@@ -96,7 +96,13 @@ class ParagraphUIView: UITextView {
           textStorage.attribute(.proseBaseSpacing, at: 0, effectiveRange: nil) != nil else { return }
     proseRoundingWidth = width
     let usable = width - textContainerInset.left - textContainerInset.right - 2 * textContainer.lineFragmentPadding
-    if ProseBlockRounding.apply(to: textStorage, width: usable) {
+    let result = ProseBlockRounding.apply(to: textStorage, width: usable)
+    let insets = UIEdgeInsets(top: result.top, left: textContainerInset.left, bottom: result.bottom, right: textContainerInset.right)
+    let insetsChanged = insets != textContainerInset
+    if insetsChanged {
+      textContainerInset = insets
+    }
+    if result.changed || insetsChanged {
       invalidateCachedSize()
     }
   }
@@ -295,6 +301,9 @@ class ParagraphUIView: UITextView {
     invalidateCachedSize()
     attributedText = finalString
     proseRoundingWidth = nil
+    if textContainerInset != .zero, !isProse {
+      textContainerInset = .zero
+    }
 
     configureAccessibility(for: finalString)
 
@@ -453,8 +462,63 @@ class ParagraphUIView: UITextView {
       element.accessibilityLabel = info?.itemLabel ?? content?.label ?? block.string
       element.accessibilityCustomActions = content?.actions
       element.accessibilityTraits = info?.isHeader == true ? [.staticText, .header] : .staticText
+      let links = Self.links(in: text, range: range)
+      let trimmed = block.string.trimmingCharacters(in: .whitespacesAndNewlines)
+      if links.count == 1, (text.string as NSString).substring(with: links[0].range) == trimmed {
+        // A block that is all link is the link, as a text view of its own reads it.
+        element.accessibilityTraits.insert(.link)
+        element.linkRange = links[0].range
+        element.url = links[0].url
+      } else if !links.isEmpty {
+        // A link inside a sentence is reached through the block's links rotor.
+        let linkElements = links.map { link -> ProseBlockAccessibilityElement in
+          let linkElement = ProseBlockAccessibilityElement(accessibilityContainer: self)
+          linkElement.range = link.range
+          linkElement.linkRange = link.range
+          linkElement.url = link.url
+          linkElement.accessibilityLabel = (text.string as NSString).substring(with: link.range)
+          linkElement.accessibilityTraits = .link
+          return linkElement
+        }
+        element.accessibilityCustomRotors = [Self.linksRotor(linkElements)]
+      }
       return element
     }
+  }
+
+  private static func links(in text: NSAttributedString, range: NSRange) -> [(range: NSRange, url: URL)] {
+    var links: [(range: NSRange, url: URL)] = []
+    text.enumerateAttribute(.link, in: range) { value, linkRange, _ in
+      if let url = value as? URL ?? (value as? String).flatMap(URL.init(string:)) {
+        links.append((linkRange, url))
+      }
+    }
+    return links
+  }
+
+  private static func linksRotor(_ links: [ProseBlockAccessibilityElement]) -> UIAccessibilityCustomRotor {
+    UIAccessibilityCustomRotor(systemType: .link) { predicate in
+      let current = links.firstIndex { $0 === predicate.currentItem.targetElement }
+      let next: Int
+      switch predicate.searchDirection {
+      case .next: next = current.map { $0 + 1 } ?? 0
+      case .previous: next = current.map { $0 - 1 } ?? links.count - 1
+      @unknown default: return nil
+      }
+      guard links.indices.contains(next) else { return nil }
+      return UIAccessibilityCustomRotorItemResult(targetElement: links[next], targetRange: nil)
+    }
+  }
+
+  /// Opens a merged prose block's link from VoiceOver, as a tap on it would.
+  func activateProseLink(_ url: URL) {
+    onUrlTap(url)
+  }
+
+  /// The first line a range is drawn on, in this view's coordinates.
+  func firstLineFrame(ofProseRange range: NSRange) -> CGRect? {
+    Self.mergingRectsPerLine(rawSegmentRects(for: range)).first?
+      .offsetBy(dx: textContainerInset.left, dy: textContainerInset.top)
   }
 
   /// A block's frame, in this view's coordinates.
@@ -640,10 +704,36 @@ fileprivate extension NSMutableAttributedString {
 /// One block of a merged prose text, for VoiceOver.
 final class ProseBlockAccessibilityElement: UIAccessibilityElement {
   var range = NSRange(location: 0, length: 0)
+  /// The link this element opens: a block that is all link, or one link of a block.
+  var linkRange: NSRange?
+  var url: URL?
+
+  private var paragraphView: ParagraphUIView? { accessibilityContainer as? ParagraphUIView }
 
   override var accessibilityFrameInContainerSpace: CGRect {
-    get { (accessibilityContainer as? ParagraphUIView)?.frame(ofProseRange: range) ?? .zero }
+    get { paragraphView?.frame(ofProseRange: range) ?? .zero }
     set {}
   }
+
+  /// A double-tap lands on the link's first line, where the link is drawn.
+  override var accessibilityActivationPoint: CGPoint {
+    get {
+      guard let linkRange, let view = paragraphView, let first = view.firstLineFrame(ofProseRange: linkRange) else {
+        return CGPoint(x: accessibilityFrame.midX, y: accessibilityFrame.midY)
+      }
+      return UIAccessibility.convertToScreenCoordinates(first, in: view).center
+    }
+    set {}
+  }
+
+  override func accessibilityActivate() -> Bool {
+    guard let url, let view = paragraphView else { return false }
+    view.activateProseLink(url)
+    return true
+  }
+}
+
+private extension CGRect {
+  var center: CGPoint { CGPoint(x: midX, y: midY) }
 }
 #endif
