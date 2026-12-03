@@ -16,11 +16,34 @@ struct BlockView: View {
     self.renderables = renderables
   }
 
+  #if canImport(UIKit)
+  @Environment(\.markdownMergesProseBlocks) var mergesProseBlocks: Bool
+  #endif
+
   var body: some View {
     VStack(alignment: .leading, spacing: config.blockSpacing) {
-      ForEach(renderables) { renderable in
-        SingleBlockView(renderable: renderable)
+      #if canImport(UIKit)
+      if mergesProseBlocks && !config.shouldAnimateText {
+        ForEach(BlockSegment.segments(renderables)) { segment in
+          switch segment {
+          case .single(let renderable):
+            SingleBlockView(renderable: renderable)
+          case .prose(_, let blocks):
+            ProseFlowView(blocks: blocks)
+          }
+        }
+      } else {
+        perBlock
       }
+      #else
+      perBlock
+      #endif
+    }
+  }
+
+  private var perBlock: some View {
+    ForEach(renderables) { renderable in
+      SingleBlockView(renderable: renderable)
     }
   }
 }

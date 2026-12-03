@@ -1,0 +1,502 @@
+//
+//  Copyright (c) Microsoft Corporation. All rights reserved.
+//  Licensed under the MIT License. See LICENSE in the project root for license information.
+//
+
+#if canImport(UIKit)
+import SwiftUI
+import UIKit
+
+// MARK: - Opt-in
+
+private struct MergesProseBlocksKey: EnvironmentKey {
+  static let defaultValue = false
+}
+
+extension EnvironmentValues {
+  /// Whether runs of prose blocks (paragraphs, headings and lists of them) are drawn as one
+  /// text view instead of one view per block. See `View.markdownMergesProseBlocks(_:)`.
+  var markdownMergesProseBlocks: Bool {
+    get { self[MergesProseBlocksKey.self] }
+    set { self[MergesProseBlocksKey.self] = newValue }
+  }
+}
+
+extension View {
+  /// Draw each run of consecutive paragraphs, headings and lists as one text view, laid out to
+  /// match the per-block views. A long document then builds a handful of text views instead of
+  /// one per paragraph and list item, which is what made long documents slow to lay out.
+  /// Code blocks, tables, quotes, math and images keep their own views. Streaming documents
+  /// (`shouldAnimateText`) keep one view per block, since they animate per block.
+  public func markdownMergesProseBlocks(_ merges: Bool = true) -> some View {
+    environment(\.markdownMergesProseBlocks, merges)
+  }
+}
+
+// MARK: - Grouping
+
+/// A block of a document as `BlockView` draws it: one block on its own, or a run of prose
+/// blocks drawn into one text view.
+enum BlockSegment: Identifiable {
+  case single(MarkdownRenderable)
+  case prose(id: String, blocks: [MarkdownRenderable])
+
+  var id: String {
+    switch self {
+    case .single(let renderable): renderable.id
+    case .prose(let id, _): id
+    }
+  }
+
+  /// Consecutive prose blocks become one `.prose` segment; everything else stays `.single`.
+  static func segments(_ renderables: [MarkdownRenderable]) -> [BlockSegment] {
+    var segments: [BlockSegment] = []
+    var run: [MarkdownRenderable] = []
+    func flush() {
+      guard let first = run.first else { return }
+      segments.append(.prose(id: "prose-" + first.id, blocks: run))
+      run = []
+    }
+    for renderable in renderables {
+      if renderable.isProse {
+        run.append(renderable)
+      } else {
+        flush()
+        segments.append(.single(renderable))
+      }
+    }
+    flush()
+    return segments
+  }
+}
+
+extension MarkdownRenderable {
+  /// Text-only blocks a single text view can lay out exactly like the per-block views:
+  /// paragraphs, headings, and lists whose items hold only such blocks.
+  var isProse: Bool {
+    switch self {
+    case .paragraph, .heading:
+      return true
+    case .orderedList(_, let items, _), .unorderedList(_, let items, _):
+      return items.allSatisfy { !$0.children.isEmpty && $0.children.allSatisfy(\.isProse) }
+    default:
+      return false
+    }
+  }
+}
+
+// MARK: - Markers
+
+/// A list marker drawn beside the text by `ParagraphUIView` (as a layer, like the inline code
+/// chip), so it never changes the line's height. Stored on the first character of a list
+/// item's first line.
+final class ProseListMarker: NSObject {
+  enum Kind {
+    case bullet(filled: Bool)
+    case checkbox(checked: Bool)
+    case number(String, font: MDFont, color: UIColor)
+    case badge(String, MarkdownRenderConfig.OrderedListBadgeStyle)
+  }
+
+  let kind: Kind
+  /// Leading edge of the marker's column, in text container coordinates.
+  let x: CGFloat
+  /// Width of the marker's column (the marker is drawn at its leading edge for numbers, and
+  /// centred for bullets, as the per-block list views do).
+  let width: CGFloat
+  /// The font of the item's first line: the marker is centred on that line.
+  let lineFont: MDFont
+
+  /// The marker's height, as the per-block list row lays it out.
+  var height: CGFloat {
+    switch kind {
+    case .bullet: ProseListMetrics.bulletSize
+    case .checkbox: ProseListMetrics.checkboxSize
+    case .number(_, let font, _): font.lineHeight
+    case .badge(_, let badge): badge.size
+    }
+  }
+
+  init(kind: Kind, x: CGFloat, width: CGFloat, lineFont: MDFont) {
+    self.kind = kind
+    self.x = x
+    self.width = width
+    self.lineFont = lineFont
+  }
+}
+
+extension NSAttributedString.Key {
+  static let proseListMarker = NSAttributedString.Key("SwiftStreamingMarkdown.proseListMarker")
+  /// Marks the range of one source block (paragraph, heading or list item line) inside a
+  /// merged prose text, for selection and accessibility. Value: `ProseBlockInfo`.
+  static let proseBlock = NSAttributedString.Key("SwiftStreamingMarkdown.proseBlock")
+  /// The gap above a block before `ProseBlockRounding` adds the previous block's rounding.
+  static let proseBaseSpacing = NSAttributedString.Key("SwiftStreamingMarkdown.proseBaseSpacing")
+}
+
+/// What a range of merged prose text was before merging, so the text view can keep selection
+/// and VoiceOver per block.
+final class ProseBlockInfo: NSObject {
+  let isHeader: Bool
+  /// VoiceOver label of a list item ("List with 3 items, item 1: …"), nil for other blocks.
+  let itemLabel: String?
+
+  init(isHeader: Bool, itemLabel: String?) {
+    self.isHeader = isHeader
+    self.itemLabel = itemLabel
+  }
+}
+
+// MARK: - Layout constants shared with the per-block views
+
+/// The per-block list views' geometry, in one place so the merged layout matches it.
+enum ProseListMetrics {
+  /// `UnorderedListView`: the marker column is 22 pt, then 1 pt before the text.
+  static let bulletColumn: CGFloat = 22
+  static let bulletGap: CGFloat = 1
+  static let bulletItemSpacing: CGFloat = 8
+  static let bulletNestingIndent: CGFloat = 8
+  static let bulletSize: CGFloat = 4
+  static let checkboxSize: CGFloat = 12
+  /// A `Spacer()`'s minimum length in an `HStack`: `SingleBlockView` puts one after every
+  /// paragraph and heading, and each list row another after its content.
+  static let spacerMinimum: CGFloat = 8
+}
+
+// MARK: - Builder
+
+/// Builds the one attributed string a `.prose` segment draws, with paragraph styles that
+/// reproduce the per-block views' indents and gaps.
+struct ProseFlowBuilder {
+  let config: MarkdownRenderConfig
+
+  /// The paragraph line spacing `SingleBlockView` gives a `.paragraph` (headings get none).
+  static let paragraphLineSpacing: CGFloat = 5
+
+  private var output = NSMutableAttributedString()
+  /// Gap owed before the next emitted line block.
+  private var pendingGap: CGFloat = 0
+
+  init(config: MarkdownRenderConfig) {
+    self.config = config
+  }
+
+  static func build(_ blocks: [MarkdownRenderable], config: MarkdownRenderConfig) -> NSMutableAttributedString {
+    var builder = ProseFlowBuilder(config: config)
+    builder.appendBlocks(blocks, indent: 0, spacing: config.blockSpacing)
+    return builder.output
+  }
+
+  /// `BlockView`: blocks stacked with `spacing` between them.
+  private mutating func appendBlocks(_ blocks: [MarkdownRenderable], indent: CGFloat, spacing: CGFloat) {
+    for (index, block) in blocks.enumerated() {
+      if index > 0 { pendingGap = spacing }
+      appendBlock(block, indent: indent)
+    }
+  }
+
+  /// `tailReserve`: the width the per-block views keep free right of the text (their spacers).
+  private mutating func appendBlock(_ block: MarkdownRenderable, indent: CGFloat, marker: ProseListMarker? = nil, itemLabel: String? = nil,
+                                    textIndent: CGFloat? = nil, tailReserve: CGFloat = ProseListMetrics.spacerMinimum) {
+    switch block {
+    case .paragraph(_, let content):
+      appendLine(content, lineSpacing: Self.paragraphLineSpacing, firstLineIndent: textIndent ?? indent, indent: textIndent ?? indent, tailReserve: tailReserve, marker: marker, info: ProseBlockInfo(isHeader: false, itemLabel: itemLabel))
+    case .heading(_, _, let content):
+      appendLine(content, lineSpacing: nil, firstLineIndent: textIndent ?? indent, indent: textIndent ?? indent, tailReserve: tailReserve, marker: marker, info: ProseBlockInfo(isHeader: true, itemLabel: itemLabel))
+    case .unorderedList(_, let items, let nestedLevel):
+      appendUnorderedList(items, nestedLevel: nestedLevel, indent: indent)
+    case .orderedList(_, let items, let start):
+      appendOrderedList(items, start: start, indent: indent)
+    default:
+      assertionFailure("Only prose blocks reach ProseFlowBuilder")
+    }
+  }
+
+  private mutating func appendUnorderedList(_ items: [MarkdownListItem], nestedLevel: Int, indent: CGFloat) {
+    let listIndent = indent + CGFloat(nestedLevel) * ProseListMetrics.bulletNestingIndent
+    let textIndent = listIndent + ProseListMetrics.bulletColumn + ProseListMetrics.bulletGap
+    for (index, item) in items.enumerated() {
+      if index > 0 { pendingGap = ProseListMetrics.bulletItemSpacing }
+      let kind: ProseListMarker.Kind = item.checkbox.map { .checkbox(checked: $0 == .checked) }
+        ?? .bullet(filled: nestedLevel % 2 == 0)
+      appendItem(item, kind: kind, markerX: listIndent, markerWidth: ProseListMetrics.bulletColumn, textIndent: textIndent,
+                 contentSpacing: ProseListMetrics.bulletGap,
+                 label: unorderedLabel(item, index: index, count: items.count),
+                 nestedIndent: listIndent, spacing: ProseListMetrics.bulletItemSpacing)
+    }
+  }
+
+  private mutating func appendOrderedList(_ items: [MarkdownListItem], start: Int, indent: CGFloat) {
+    let marker = config.orderedListStyle.orderedListMarker
+    for (index, item) in items.enumerated() {
+      if index > 0 { pendingGap = marker.itemSpacing }
+      let number = start + index
+      let kind: ProseListMarker.Kind
+      let markerWidth: CGFloat
+      switch marker {
+      case .plain:
+        let font = config.orderedListStyle.textFonts.bold ?? config.orderedListStyle.textFonts.normal
+        let text = "\(number)."
+        kind = .number(text, font: font, color: MDColor(config.orderedListStyle.textColor))
+        markerWidth = Self.textWidth(text, font: font, kerning: config.orderedListStyle.textFonts.preferredLetterSpacing)
+      case .badge(let badge):
+        kind = .badge("\(number)", badge)
+        markerWidth = badge.size
+      }
+      let label: String? = item.children.first.flatMap { child -> String? in
+        guard case .paragraph(_, let contents) = child else { return nil }
+        return markdownListAccessibilityLabel(for: contents.string, at: index, length: items.count)
+      }
+      appendItem(item, kind: kind, markerX: indent, markerWidth: markerWidth,
+                 textIndent: indent + markerWidth + marker.contentSpacing, contentSpacing: marker.contentSpacing,
+                 label: label, nestedIndent: indent + marker.nestedIndent, spacing: marker.itemSpacing)
+    }
+  }
+
+  /// One list item: its first block beside the marker, the rest stacked below it.
+  private mutating func appendItem(_ item: MarkdownListItem, kind: ProseListMarker.Kind, markerX: CGFloat, markerWidth: CGFloat,
+                                   textIndent: CGFloat, contentSpacing: CGFloat, label: String?, nestedIndent: CGFloat, spacing: CGFloat) {
+    // The row's spacing before its trailing Spacer, that Spacer, and the block's own Spacer.
+    let rowReserve = contentSpacing + 2 * ProseListMetrics.spacerMinimum
+    guard let first = item.children.first else { return }
+    let marker = ProseListMarker(kind: kind, x: markerX, width: markerWidth, lineFont: Self.firstFont(of: first))
+    switch first {
+    case .paragraph, .heading:
+      appendBlock(first, indent: markerX, marker: marker, itemLabel: label, textIndent: textIndent, tailReserve: rowReserve)
+    default:
+      // A list as an item's first block: the marker sits beside its first line.
+      pendingMarker = marker
+      appendBlock(first, indent: textIndent)
+    }
+    if item.children.count > 1 {
+      pendingGap = spacing
+      appendBlocks(Array(item.children.dropFirst()), indent: nestedIndent, spacing: config.blockSpacing)
+    }
+  }
+
+  private var pendingMarker: ProseListMarker?
+
+  private mutating func appendLine(_ content: NSAttributedString, lineSpacing: CGFloat?, firstLineIndent: CGFloat, indent: CGFloat, tailReserve: CGFloat,
+                                   marker: ProseListMarker?, info: ProseBlockInfo) {
+    let line = NSMutableAttributedString(attributedString: content)
+    let style = NSMutableParagraphStyle()
+    style.alignment = .left
+    style.lineSpacing = lineSpacing ?? 0
+    style.firstLineHeadIndent = firstLineIndent
+    style.headIndent = indent
+    style.tailIndent = -tailReserve
+    style.paragraphSpacingBefore = output.length == 0 ? 0 : pendingGap
+    if lineSpacing == nil, line.length > 0,
+       let existing = line.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle {
+      // Headings keep their own paragraph style apart from indent and gap.
+      style.setParagraphStyle(existing)
+      style.firstLineHeadIndent = firstLineIndent
+      style.headIndent = indent
+      style.tailIndent = -tailReserve
+      style.paragraphSpacingBefore = output.length == 0 ? 0 : pendingGap
+    }
+    if output.length > 0 {
+      // In one text view TextKit also puts a paragraph's line spacing above its first line,
+      // where a text view of its own adds nothing, so the gap gives that much back.
+      style.paragraphSpacingBefore = max(0, pendingGap - style.lineSpacing)
+    }
+    pendingGap = 0
+    let range = NSRange(location: 0, length: line.length)
+    line.addAttribute(.paragraphStyle, value: style, range: range)
+    line.addAttribute(.proseBlock, value: info, range: range)
+    line.addAttribute(.proseBaseSpacing, value: style.paragraphSpacingBefore, range: range)
+    if let marker = marker ?? pendingMarker, line.length > 0 {
+      line.addAttribute(.proseListMarker, value: marker, range: NSRange(location: 0, length: 1))
+      pendingMarker = nil
+    }
+    // Hard line breaks inside a block stay line separators, so the block stays one paragraph.
+    line.mutableString.replaceOccurrences(of: "\n", with: "\u{2028}", options: [], range: NSRange(location: 0, length: line.length))
+    if output.length > 0 {
+      // The break ends the previous block, so it carries that block's attributes.
+      var attributes = output.attributes(at: output.length - 1, effectiveRange: nil)
+      attributes[.proseListMarker] = nil
+      attributes[.attachment] = nil
+      attributes[.link] = nil
+      output.append(NSAttributedString(string: "\n", attributes: attributes))
+    }
+    output.append(line)
+  }
+
+  private func unorderedLabel(_ item: MarkdownListItem, index: Int, count: Int) -> String? {
+    guard case .paragraph(_, let contents) = item.children.first else { return nil }
+    let label = markdownListAccessibilityLabel(for: contents.string, at: index, length: count)
+    switch item.checkbox {
+    case .checked: return "\(label), \(String.taskListItemChecked)"
+    case .unchecked: return "\(label), \(String.taskListItemUnchecked)"
+    case .none: return label
+    }
+  }
+
+  private static func firstFont(of block: MarkdownRenderable) -> MDFont {
+    switch block {
+    case .paragraph(_, let content), .heading(_, _, let content):
+      if content.length > 0, let citation = content.attribute(.attachment, at: 0, effectiveRange: nil) as? InlineCitationAttachment {
+        return citation.font
+      }
+      var found: MDFont?
+      content.enumerateAttribute(.font, in: NSRange(location: 0, length: content.length)) { value, _, stop in
+        if let font = value as? MDFont { found = font; stop.pointee = true }
+      }
+      return found ?? Typography.base.mdFont
+    default:
+      return Typography.base.mdFont
+    }
+  }
+
+  /// The width SwiftUI gives `Text(verbatim:)` in this font (`OrderedListView`'s marker).
+  static func textWidth(_ text: String, font: MDFont, kerning: CGFloat?) -> CGFloat {
+    var attributes: [NSAttributedString.Key: Any] = [.font: font]
+    if let kerning { attributes[.kern] = kerning }
+    return ceil((text as NSString).size(withAttributes: attributes).width)
+  }
+}
+
+// MARK: - View
+
+/// A `.prose` segment: its blocks drawn into one `ParagraphView`.
+struct ProseFlowView: View {
+  @Environment(\.markdownConfig) var config: MarkdownRenderConfig
+  let blocks: [MarkdownRenderable]
+
+  var body: some View {
+    // Full width: each block's paragraph style keeps the room its own row's spacers kept.
+    ParagraphView(contents: ProseFlowCache.shared.text(for: blocks, config: config))
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
+/// Builds each segment's text once per document and config: SwiftUI evaluates `body` often,
+/// and the text is compared by value on every update.
+@MainActor
+final class ProseFlowCache {
+  static let shared = ProseFlowCache()
+  private let cache = NSCache<NSString, NSMutableAttributedString>()
+
+  func text(for blocks: [MarkdownRenderable], config: MarkdownRenderConfig) -> NSMutableAttributedString {
+    var hasher = Hasher()
+    hasher.combine(config)
+    for block in blocks { hasher.combine(block.id) }
+    let key = "\(hasher.finalize())-\(blocks.count)-\(ObjectIdentifier(blocks.first.map(Self.storage) ?? NSObject()).hashValue)" as NSString
+    if let cached = cache.object(forKey: key) { return cached }
+    let text = ProseFlowBuilder.build(blocks, config: config)
+    cache.setObject(text, forKey: key)
+    return text
+  }
+
+  /// Identity of the block's text storage, so a re-parse with the same ids builds again.
+  private static func storage(_ block: MarkdownRenderable) -> AnyObject {
+    switch block {
+    case .paragraph(_, let content), .heading(_, _, let content): return content
+    default: return NSObject()
+    }
+  }
+}
+#endif
+
+#if canImport(UIKit)
+// MARK: - Marker drawing
+
+/// Draws a list marker as the per-block list views do (`UnorderedListView.bulletView`,
+/// `OrderedListView.markerView`).
+enum ProseListMarkerRenderer {
+  static func image(for marker: ProseListMarker, traits: UITraitCollection) -> UIImage {
+    let format = UIGraphicsImageRendererFormat(for: traits)
+    switch marker.kind {
+    case .bullet(let filled):
+      return symbol(filled ? "circle.fill" : "circle", size: ProseListMetrics.bulletSize, traits: traits, format: format)
+    case .checkbox(let checked):
+      return symbol(checked ? "checkmark.square.fill" : "square", size: ProseListMetrics.checkboxSize, traits: traits, format: format)
+    case .number(let text, let font, let color):
+      let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color.resolvedColor(with: traits)]
+      let string = NSAttributedString(string: text, attributes: attributes)
+      let size = CGSize(width: ceil(string.size().width), height: ceil(font.lineHeight))
+      return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+        string.draw(at: .zero)
+      }
+    case .badge(let text, let badge):
+      let size = CGSize(width: badge.size, height: badge.size)
+      return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+        let rect = CGRect(origin: .zero, size: size)
+        let fill = UIBezierPath(roundedRect: rect, cornerRadius: badge.cornerRadius)
+        UIColor(badge.fillColor).resolvedColor(with: traits).setFill()
+        fill.fill()
+        if badge.borderWidth > 0 {
+          let inset = badge.borderWidth / 2
+          let border = UIBezierPath(roundedRect: rect.insetBy(dx: inset, dy: inset), cornerRadius: max(0, badge.cornerRadius - inset))
+          border.lineWidth = badge.borderWidth
+          UIColor(badge.borderColor).resolvedColor(with: traits).setStroke()
+          border.stroke()
+        }
+        let string = NSAttributedString(string: text, attributes: [
+          .font: badge.font, .foregroundColor: UIColor(badge.textColor).resolvedColor(with: traits),
+        ])
+        let textSize = string.size()
+        string.draw(at: CGPoint(x: (size.width - textSize.width) / 2, y: (size.height - textSize.height) / 2))
+      }
+    }
+  }
+
+  private static func symbol(_ name: String, size: CGFloat, traits: UITraitCollection, format: UIGraphicsImageRendererFormat) -> UIImage {
+    let color = UIColor(Color.Theme.Foreground.Primary.Primary450).resolvedColor(with: traits)
+    let box = CGSize(width: size, height: size)
+    return UIGraphicsImageRenderer(size: box, format: format).image { _ in
+      UIImage(systemName: name)?.withTintColor(color, renderingMode: .alwaysOriginal).draw(in: CGRect(origin: .zero, size: box))
+    }
+  }
+}
+#endif
+
+#if canImport(UIKit)
+/// A block drawn in a text view of its own is as tall as its text rounded up to a whole point
+/// (`ParagraphView.sizeThatFits`). In merged prose each block's rounding is added to the gap
+/// above the next block, so every block starts where it did with one view per block.
+enum ProseBlockRounding {
+  /// Updates the gaps for `width`. Returns whether anything changed.
+  @discardableResult
+  static func apply(to storage: NSMutableAttributedString, width: CGFloat) -> Bool {
+    guard width > 0, width.isFinite, storage.length > 0 else { return false }
+    let string = storage.string as NSString
+    var carry: CGFloat?
+    var changed = false
+    storage.beginEditing()
+    string.enumerateSubstrings(in: NSRange(location: 0, length: string.length), options: [.byParagraphs, .substringNotRequired]) { _, range, _, _ in
+      guard range.length > 0,
+            let base = storage.attribute(.proseBaseSpacing, at: range.location, effectiveRange: nil) as? CGFloat,
+            let style = storage.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle else {
+        carry = nil
+        return
+      }
+      // A list row centres its marker on the item's first line; a marker taller than that
+      // line makes the row reach above the text (and below a short item).
+      let marker = storage.attribute(.proseListMarker, at: range.location, effectiveRange: nil) as? ProseListMarker
+      let lineHalf = marker.map { $0.lineFont.lineHeight / 2 } ?? 0
+      let markerHalf = (marker?.height ?? 0) / 2
+      let above = max(0, markerHalf - lineHalf)
+      let spacing = base + (carry ?? 0) + (range.location == 0 ? 0 : above)
+      if abs(style.paragraphSpacingBefore - spacing) > 0.001 {
+        let updated = style.mutableCopy() as! NSMutableParagraphStyle
+        updated.paragraphSpacingBefore = spacing
+        storage.addAttribute(.paragraphStyle, value: updated, range: range)
+        changed = true
+      }
+      // The block measured on its own, as its own text view would be.
+      let block = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
+      let alone = style.mutableCopy() as! NSMutableParagraphStyle
+      alone.paragraphSpacingBefore = 0
+      block.addAttribute(.paragraphStyle, value: alone, range: NSRange(location: 0, length: block.length))
+      let height = block.boundingRect(with: CGSize(width: width, height: .greatestFiniteMagnitude),
+                                      options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil).height
+      let rounded = height.rounded(.up)
+      carry = rounded - height + max(0, lineHalf + markerHalf - rounded)
+    }
+    storage.endEditing()
+    return changed
+  }
+}
+#endif

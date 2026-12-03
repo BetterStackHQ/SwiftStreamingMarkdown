@@ -74,7 +74,33 @@ class ParagraphUIView: UITextView {
       AppAppearance.update(style: traitCollection.userInterfaceStyle)
       // Chip colours are resolved into CGColors at draw time; re-resolve for the new appearance.
       updateInlineCodeChips()
+      updateListMarkers()
     }
+  }
+
+  /// The width merged prose gaps were last rounded for (`ProseBlockRounding`).
+  private var proseRoundingWidth: CGFloat?
+
+  private func roundProseBlocks(width: CGFloat) {
+    guard width > 0, width.isFinite, width != proseRoundingWidth else { return }
+    guard textStorage.length > 0,
+          textStorage.attribute(.proseBaseSpacing, at: 0, effectiveRange: nil) != nil else { return }
+    proseRoundingWidth = width
+    let usable = width - textContainerInset.left - textContainerInset.right - 2 * textContainer.lineFragmentPadding
+    if ProseBlockRounding.apply(to: textStorage, width: usable) {
+      invalidateCachedSize()
+    }
+  }
+
+  override func sizeThatFits(_ size: CGSize) -> CGSize {
+    roundProseBlocks(width: size.width)
+    let fitted = super.sizeThatFits(size)
+    // Merged prose keeps each block's right margin in its paragraph styles, measured from the
+    // full width; hugging the widest line would narrow the container and take it twice.
+    if proseRoundingWidth != nil, size.width.isFinite {
+      return CGSize(width: size.width, height: fitted.height)
+    }
+    return fitted
   }
 
   override var intrinsicContentSize: CGSize {
@@ -100,6 +126,53 @@ class ParagraphUIView: UITextView {
     }
     invalidateIntrinsicContentSize()
     updateInlineCodeChips()
+    updateListMarkers()
+  }
+
+  // MARK: - List markers (merged prose)
+
+  /// Hosts the bullets, checkboxes and numbers of a merged prose text (`.proseListMarker`).
+  private let listMarkerLayer = CALayer()
+
+  /// The marker layers currently drawn, in text order (tests read these back).
+  var listMarkerLayers: [CALayer] { listMarkerLayer.sublayers ?? [] }
+
+  private func updateListMarkers() {
+    listMarkerLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+    let text: NSAttributedString = attributedText
+    guard text.length > 0 else { return }
+    var markers: [(Int, ProseListMarker)] = []
+    text.enumerateAttribute(.proseListMarker, in: NSRange(location: 0, length: text.length)) { value, range, _ in
+      if let marker = value as? ProseListMarker { markers.append((range.location, marker)) }
+    }
+    guard !markers.isEmpty else { return }
+
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    listMarkerLayer.frame = bounds
+    let scale = window?.screen.scale ?? traitCollection.displayScale
+    for (location, marker) in markers {
+      guard let line = rawSegmentRects(for: NSRange(location: location, length: 1)).first else { continue }
+      // The per-block list rows centre the marker on the middle of the item's first line.
+      let centreY = line.minY + marker.lineFont.lineHeight / 2 + textContainerInset.top
+      let image = ProseListMarkerRenderer.image(for: marker, traits: traitCollection)
+      let size = image.size
+      let x: CGFloat
+      switch marker.kind {
+      case .bullet, .checkbox: x = marker.x + (marker.width - size.width) / 2
+      case .number, .badge: x = marker.x
+      }
+      let sublayer = CALayer()
+      sublayer.contents = image.cgImage
+      sublayer.contentsScale = image.scale
+      sublayer.frame = CGRect(
+        x: (x + textContainerInset.left) * scale / scale,
+        y: ((centreY - size.height / 2) * scale).rounded() / scale,
+        width: size.width, height: size.height
+      )
+      listMarkerLayer.addSublayer(sublayer)
+    }
+    CATransaction.commit()
   }
 
   // MARK: - Inline code chips
@@ -212,6 +285,7 @@ class ParagraphUIView: UITextView {
     tearDownDisplayLink()
     invalidateCachedSize()
     attributedText = finalString
+    proseRoundingWidth = nil
 
     configureAccessibility(for: finalString)
 
@@ -288,6 +362,7 @@ class ParagraphUIView: UITextView {
 
     // Beneath every subview's layer (the text canvas included), so chips sit under the glyphs.
     layer.insertSublayer(inlineCodeChipLayer, at: 0)
+    layer.addSublayer(listMarkerLayer)
 
     // Disable drag interaction to prevent crashes related to dragging from a view that might disappear
     textDragInteraction?.isEnabled = false
