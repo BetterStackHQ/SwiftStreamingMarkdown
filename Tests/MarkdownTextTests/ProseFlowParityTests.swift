@@ -72,19 +72,10 @@ final class ProseFlowParityTests: XCTestCase {
                                         contentSpacing: 10, itemSpacing: 20))))),
     ]
     var report: [String] = []
+    }
     for (configName, config) in configs {
       for (name, text) in Self.samples {
         let document = await MarkdownParserImpl().parse(text: text, config: config)
-        if case .heading(_, _, let c)? = document.renderables.first {
-          print("HEADINGSTYLE", c.attribute(.paragraphStyle, at: 0, effectiveRange: nil) ?? "none", (c.attribute(.font, at: 0, effectiveRange: nil) as? UIFont).map { "\($0.pointSize) lh=\($0.lineHeight)" } ?? "")
-        }
-        if configName == "default", name == "bullets", case .prose(_, let blocks) = BlockSegment.segments(document.renderables)[0] {
-          let t = ProseFlowBuilder.build(blocks, config: config)
-          (t.string as NSString).enumerateSubstrings(in: NSRange(location: 0, length: t.length), options: .byParagraphs) { sub, r, _, _ in
-            let st = t.attribute(.paragraphStyle, at: r.location, effectiveRange: nil) as? NSParagraphStyle
-            print("PSTYLE first=\(st?.firstLineHeadIndent ?? -1) head=\(st?.headIndent ?? -1) tail=\(st?.tailIndent ?? -1) before=\(st?.paragraphSpacingBefore ?? -1) \(sub?.prefix(20) ?? "")")
-          }
-        }
         let before = render(document, config: config, merged: false)
         let after = render(document, config: config, merged: true)
         let diff = Self.compare(before, after)
@@ -119,16 +110,6 @@ final class ProseFlowParityTests: XCTestCase {
       done.fulfill()
     }
     wait(for: [done], timeout: 30)
-    if !merged {
-      func walk(_ v: UIView) {
-        if let p = v as? ParagraphUIView {
-          let f = p.convert(p.bounds, to: host.view)
-          print("PVFRAME x=\(f.minX) w=\(f.width) h=\(f.height) y=\(f.minY) \(p.attributedText.string.prefix(20))")
-        }
-        v.subviews.forEach(walk)
-      }
-      walk(host.view)
-    }
     return result!
   }
 

@@ -361,7 +361,8 @@ struct ProseFlowBuilder {
   /// The width SwiftUI gives `Text(verbatim:)` in this font (`OrderedListView`'s marker).
   static func textWidth(_ text: String, font: MDFont, kerning: CGFloat?, scale: CGFloat) -> CGFloat {
     var attributes: [NSAttributedString.Key: Any] = [.font: font]
-    if let kerning { attributes[.kern] = kerning }
+    // SwiftUI keeps the font's own pair kerning under `.kerning(0)`; `.kern: 0` would turn it off.
+    if let kerning, kerning != 0 { attributes[.kern] = kerning }
     // SwiftUI sizes the marker's `Text` up to a whole screen pixel, not a whole point.
     return ceil((text as NSString).size(withAttributes: attributes).width * scale) / scale
   }
@@ -442,50 +443,43 @@ final class ProseFlowCache {
 
 /// Draws a list marker as the per-block list views do (`UnorderedListView.bulletView`,
 /// `OrderedListView.markerView`).
+@MainActor
 enum ProseListMarkerRenderer {
+  private static let cache = NSCache<NSString, UIImage>()
+
   static func image(for marker: ProseListMarker, traits: UITraitCollection) -> UIImage {
-    let format = UIGraphicsImageRendererFormat(for: traits)
+    let scale = traits.displayScale > 0 ? traits.displayScale : 1
+    let scheme: ColorScheme = traits.userInterfaceStyle == .dark ? .dark : .light
     switch marker.kind {
     case .bullet(let filled):
-      return symbol(filled ? "circle.fill" : "circle", size: ProseListMetrics.bulletSize, traits: traits, format: format)
+      return rendered(ListMarkerViews.symbol(filled ? "circle.fill" : "circle", size: ProseListMetrics.bulletSize),
+                      key: "bullet \(filled)", scheme: scheme, scale: scale)
     case .checkbox(let checked):
-      return symbol(checked ? "checkmark.square.fill" : "square", size: ProseListMetrics.checkboxSize, traits: traits, format: format)
+      return rendered(ListMarkerViews.symbol(checked ? "checkmark.square.fill" : "square", size: ProseListMetrics.checkboxSize),
+                      key: "checkbox \(checked)", scheme: scheme, scale: scale)
     case .number(let text, let font, let color):
       let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color.resolvedColor(with: traits)]
       let string = NSAttributedString(string: text, attributes: attributes)
       let size = CGSize(width: ceil(string.size().width), height: ceil(font.lineHeight))
-      return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+      return UIGraphicsImageRenderer(size: size, format: UIGraphicsImageRendererFormat(for: traits)).image { _ in
         string.draw(at: .zero)
       }
     case .badge(let text, let badge):
-      let size = CGSize(width: badge.size, height: badge.size)
-      return UIGraphicsImageRenderer(size: size, format: format).image { _ in
-        let rect = CGRect(origin: .zero, size: size)
-        let fill = UIBezierPath(roundedRect: rect, cornerRadius: badge.cornerRadius)
-        UIColor(badge.fillColor).resolvedColor(with: traits).setFill()
-        fill.fill()
-        if badge.borderWidth > 0 {
-          let inset = badge.borderWidth / 2
-          let border = UIBezierPath(roundedRect: rect.insetBy(dx: inset, dy: inset), cornerRadius: max(0, badge.cornerRadius - inset))
-          border.lineWidth = badge.borderWidth
-          UIColor(badge.borderColor).resolvedColor(with: traits).setStroke()
-          border.stroke()
-        }
-        let string = NSAttributedString(string: text, attributes: [
-          .font: badge.font, .foregroundColor: UIColor(badge.textColor).resolvedColor(with: traits),
-        ])
-        let textSize = string.size()
-        string.draw(at: CGPoint(x: (size.width - textSize.width) / 2, y: (size.height - textSize.height) / 2))
-      }
+      return rendered(ListMarkerViews.badge(text, badge),
+                      key: "badge \(text) \(badge.hashValue)",
+                      scheme: scheme, scale: scale)
     }
   }
 
-  private static func symbol(_ name: String, size: CGFloat, traits: UITraitCollection, format: UIGraphicsImageRendererFormat) -> UIImage {
-    let color = UIColor(Color.Theme.Foreground.Primary.Primary450).resolvedColor(with: traits)
-    let box = CGSize(width: size, height: size)
-    return UIGraphicsImageRenderer(size: box, format: format).image { _ in
-      UIImage(systemName: name)?.withTintColor(color, renderingMode: .alwaysOriginal).draw(in: CGRect(origin: .zero, size: box))
-    }
+  /// The marker as SwiftUI draws it in a list row.
+  private static func rendered(_ view: some View, key: String, scheme: ColorScheme, scale: CGFloat) -> UIImage {
+    let cacheKey = "\(key) \(scheme) \(scale)" as NSString
+    if let image = cache.object(forKey: cacheKey) { return image }
+    let renderer = ImageRenderer(content: view.environment(\.colorScheme, scheme))
+    renderer.scale = scale
+    let image = renderer.uiImage ?? UIImage()
+    cache.setObject(image, forKey: cacheKey)
+    return image
   }
 }
 #endif
@@ -504,6 +498,19 @@ enum ProseBlockRounding {
     var bottom: CGFloat = 0
   }
 
+  private static func setSpacing(after spacing: CGFloat, in storage: NSMutableAttributedString, paragraph: NSRange) -> Bool {
+    guard paragraph.length > 0,
+          let style = storage.attribute(.paragraphStyle, at: paragraph.location, effectiveRange: nil) as? NSParagraphStyle,
+          abs(style.paragraphSpacing - spacing) > 0.001 else { return false }
+    storage.enumerateAttribute(.paragraphStyle, in: paragraph) { value, range, _ in
+      guard let current = value as? NSParagraphStyle else { return }
+      let updated = current.mutableCopy() as! NSMutableParagraphStyle
+      updated.paragraphSpacing = spacing
+      storage.addAttribute(.paragraphStyle, value: updated, range: range)
+    }
+    return true
+  }
+
   /// Updates the gaps for `width`. Each block's text lands where its own view's text did:
   /// SwiftUI stacks the views at exact positions and snaps each to the screen's pixel grid
   /// (`scale` pixels per point), so a block starts at that snapped position here too.
@@ -512,18 +519,20 @@ enum ProseBlockRounding {
     var result = Result()
     guard width > 0, width.isFinite, storage.length > 0 else { return result }
     let scale = scale > 0 ? scale : 1
-    func snapped(_ y: CGFloat) -> CGFloat { (y * scale).rounded() / scale }
+    func snapped(_ y: CGFloat) -> CGFloat { (y * scale - 0.001).rounded(.up) / scale }
     var changed = false
     // Where the previous block's own view would have ended (`exactEnd`), and where its text
     // ends here (`mergedEnd`); nil before the first block or after a block without gaps.
     var exactEnd: CGFloat?
     var mergedEnd: CGFloat = 0
     var end: CGFloat = 0
+    var previousLast: NSRange?
     storage.beginEditing()
     for block in ProseBlocks.ranges(in: storage) {
       guard let base = storage.attribute(.proseBaseSpacing, at: block.location, effectiveRange: nil) as? CGFloat,
             let style = storage.attribute(.paragraphStyle, at: block.location, effectiveRange: nil) as? NSParagraphStyle else {
         exactEnd = nil
+        previousLast = nil
         continue
       }
       // A list row centres its marker on the item's first line; a marker taller than that
@@ -545,14 +554,22 @@ enum ProseBlockRounding {
         exactTop = mergedEnd + base + above
         spacing = base + above
       }
-      let first = (storage.string as NSString).paragraphRange(for: NSRange(location: block.location, length: 0))
+      let text = storage.string as NSString
+      let first = text.paragraphRange(for: NSRange(location: block.location, length: 0))
       let firstInBlock = NSIntersectionRange(first, block)
-      if abs(style.paragraphSpacingBefore - spacing) > 0.001 {
+      // The gap ends the previous paragraph rather than starting this one: TextKit draws each
+      // paragraph in its own layer from the paragraph's top, so this block's layer starts on
+      // the whole point its own view started on, and its glyphs fall on the same pixels.
+      if let previous = previousLast {
+        changed = setSpacing(after: spacing, in: storage, paragraph: previous) || changed
+      }
+      if style.paragraphSpacingBefore != 0 {
         let updated = style.mutableCopy() as! NSMutableParagraphStyle
-        updated.paragraphSpacingBefore = spacing
+        updated.paragraphSpacingBefore = 0
         storage.addAttribute(.paragraphStyle, value: updated, range: firstInBlock)
         changed = true
       }
+      previousLast = text.paragraphRange(for: NSRange(location: NSMaxRange(block) - (block.length > 0 ? 1 : 0), length: 0))
       // The block measured on its own, as its own text view would be.
       let alone = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: block))
       let firstStyle = style.mutableCopy() as! NSMutableParagraphStyle
@@ -565,6 +582,9 @@ enum ProseBlockRounding {
       mergedEnd = mergedTop + height
       exactEnd = exactTop + rounded + below
       end = exactTop + rounded + below
+    }
+    if let previous = previousLast {
+      changed = setSpacing(after: 0, in: storage, paragraph: previous) || changed
     }
     storage.endEditing()
     result.changed = changed

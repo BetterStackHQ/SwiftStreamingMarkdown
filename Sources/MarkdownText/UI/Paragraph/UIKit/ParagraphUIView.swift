@@ -206,9 +206,11 @@ class ParagraphUIView: UITextView {
       let sublayer = CALayer()
       sublayer.contents = image.cgImage
       sublayer.contentsScale = image.scale
+      // Placed by the marker's own height (a number's line, not its image rounded up) and
+      // snapped to the pixel grid, as SwiftUI placed the row's marker view.
       sublayer.frame = CGRect(
-        x: (x + textContainerInset.left) * scale / scale,
-        y: ((centreY - size.height / 2) * scale).rounded() / scale,
+        x: ((x + textContainerInset.left) * scale).rounded() / scale,
+        y: ((centreY - marker.height / 2) * scale).rounded() / scale,
         width: size.width, height: size.height
       )
       listMarkerLayer.addSublayer(sublayer)
