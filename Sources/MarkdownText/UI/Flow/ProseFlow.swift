@@ -302,19 +302,26 @@ struct ProseFlowBuilder {
     }
     pendingGap = 0
     let range = NSRange(location: 0, length: line.length)
-    line.addAttribute(.paragraphStyle, value: style, range: range)
+    // A hard line break inside a block starts a paragraph with no gap above it, as it does in
+    // the block's own text view; only the block's first paragraph carries the gap.
+    let continuation = style.mutableCopy() as! NSMutableParagraphStyle
+    continuation.paragraphSpacingBefore = 0
+    line.addAttribute(.paragraphStyle, value: continuation, range: range)
+    let first = (line.string as NSString).paragraphRange(for: NSRange(location: 0, length: 0))
+    line.addAttribute(.paragraphStyle, value: style, range: first)
     line.addAttribute(.proseBlock, value: info, range: range)
-    line.addAttribute(.proseBaseSpacing, value: style.paragraphSpacingBefore, range: range)
+    if line.length > 0 {
+      line.addAttribute(.proseBaseSpacing, value: style.paragraphSpacingBefore, range: NSRange(location: 0, length: 1))
+    }
     if let marker = marker ?? pendingMarker, line.length > 0 {
       line.addAttribute(.proseListMarker, value: marker, range: NSRange(location: 0, length: 1))
       pendingMarker = nil
     }
-    // Hard line breaks inside a block stay line separators, so the block stays one paragraph.
-    line.mutableString.replaceOccurrences(of: "\n", with: "\u{2028}", options: [], range: NSRange(location: 0, length: line.length))
     if output.length > 0 {
       // The break ends the previous block, so it carries that block's attributes.
       var attributes = output.attributes(at: output.length - 1, effectiveRange: nil)
       attributes[.proseListMarker] = nil
+      attributes[.proseBaseSpacing] = nil
       attributes[.attachment] = nil
       attributes[.link] = nil
       output.append(NSAttributedString(string: "\n", attributes: attributes))
@@ -485,42 +492,61 @@ enum ProseBlockRounding {
   @discardableResult
   static func apply(to storage: NSMutableAttributedString, width: CGFloat) -> Bool {
     guard width > 0, width.isFinite, storage.length > 0 else { return false }
-    let string = storage.string as NSString
     var carry: CGFloat?
     var changed = false
     storage.beginEditing()
-    string.enumerateSubstrings(in: NSRange(location: 0, length: string.length), options: [.byParagraphs, .substringNotRequired]) { _, range, _, _ in
-      guard range.length > 0,
-            let base = storage.attribute(.proseBaseSpacing, at: range.location, effectiveRange: nil) as? CGFloat,
-            let style = storage.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle else {
+    for block in ProseBlocks.ranges(in: storage) {
+      guard let base = storage.attribute(.proseBaseSpacing, at: block.location, effectiveRange: nil) as? CGFloat,
+            let style = storage.attribute(.paragraphStyle, at: block.location, effectiveRange: nil) as? NSParagraphStyle else {
         carry = nil
-        return
+        continue
       }
       // A list row centres its marker on the item's first line; a marker taller than that
       // line makes the row reach above the text (and below a short item).
-      let marker = storage.attribute(.proseListMarker, at: range.location, effectiveRange: nil) as? ProseListMarker
+      let marker = storage.attribute(.proseListMarker, at: block.location, effectiveRange: nil) as? ProseListMarker
       let lineHalf = marker.map { $0.lineFont.lineHeight / 2 } ?? 0
       let markerHalf = (marker?.height ?? 0) / 2
       let above = max(0, markerHalf - lineHalf)
-      let spacing = base + (carry ?? 0) + (range.location == 0 ? 0 : above)
+      let spacing = base + (carry ?? 0) + (block.location == 0 ? 0 : above)
+      let first = (storage.string as NSString).paragraphRange(for: NSRange(location: block.location, length: 0))
+      let firstInBlock = NSIntersectionRange(first, block)
       if abs(style.paragraphSpacingBefore - spacing) > 0.001 {
         let updated = style.mutableCopy() as! NSMutableParagraphStyle
         updated.paragraphSpacingBefore = spacing
-        storage.addAttribute(.paragraphStyle, value: updated, range: range)
+        storage.addAttribute(.paragraphStyle, value: updated, range: firstInBlock)
         changed = true
       }
       // The block measured on its own, as its own text view would be.
-      let block = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
-      let alone = style.mutableCopy() as! NSMutableParagraphStyle
-      alone.paragraphSpacingBefore = 0
-      block.addAttribute(.paragraphStyle, value: alone, range: NSRange(location: 0, length: block.length))
-      let height = block.boundingRect(with: CGSize(width: width, height: .greatestFiniteMagnitude),
+      let alone = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: block))
+      let firstStyle = style.mutableCopy() as! NSMutableParagraphStyle
+      firstStyle.paragraphSpacingBefore = 0
+      alone.addAttribute(.paragraphStyle, value: firstStyle, range: NSRange(location: 0, length: firstInBlock.length))
+      let height = alone.boundingRect(with: CGSize(width: width, height: .greatestFiniteMagnitude),
                                       options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil).height
       let rounded = height.rounded(.up)
       carry = rounded - height + max(0, lineHalf + markerHalf - rounded)
     }
     storage.endEditing()
     return changed
+  }
+}
+#endif
+
+#if canImport(UIKit)
+/// The blocks of a merged prose text: each block's range, without the break that ends it.
+enum ProseBlocks {
+  static func ranges(in text: NSAttributedString) -> [NSRange] {
+    var ranges: [NSRange] = []
+    let string = text.string as NSString
+    text.enumerateAttribute(.proseBlock, in: NSRange(location: 0, length: text.length)) { value, range, _ in
+      guard value != nil else { return }
+      var block = range
+      if block.length > 0, NSMaxRange(block) < text.length, string.character(at: NSMaxRange(block) - 1) == 0x0A {
+        block.length -= 1
+      }
+      ranges.append(block)
+    }
+    return ranges
   }
 }
 #endif

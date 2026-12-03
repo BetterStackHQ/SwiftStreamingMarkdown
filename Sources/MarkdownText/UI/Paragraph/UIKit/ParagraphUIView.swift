@@ -25,6 +25,15 @@ class ParagraphUIView: UITextView {
 
   private(set) var paragraphContents: NSMutableAttributedString = NSMutableAttributedString()
   private(set) var lineSpacing: CGFloat?
+  /// The selection before the latest change (merged prose keeps selections in one block).
+  fileprivate var lastSelection: NSRange?
+  /// The text view's own accessibility settings, kept while it draws merged prose.
+  private var accessibilityDefaults: (isElement: Bool, traits: UIAccessibilityTraits)?
+  /// Whether this view draws merged prose (`ProseFlowView`): several blocks in one text.
+  var isProse: Bool {
+    let text: NSAttributedString = attributedText
+    return text.length > 0 && text.attribute(.proseBlock, at: 0, effectiveRange: nil) != nil
+  }
   private var activeAnimations: [FadeAnimationData] = []
   private var fadeAnimationDisplayLink: CADisplayLink?
   private var cachedSize: CachedParagraphUIViewSize?
@@ -425,8 +434,49 @@ class ParagraphUIView: UITextView {
     return AccessibilityContent(label: accessibilityLabel, actions: actions)
   }
 
+  /// Merged prose reads block by block, as when every block was a text view of its own: one
+  /// element per block with that block's label, its list item label, heading trait and
+  /// citation actions.
+  private func configureProseAccessibility(for text: NSAttributedString) {
+    if accessibilityDefaults == nil {
+      accessibilityDefaults = (isAccessibilityElement, accessibilityTraits)
+    }
+    isAccessibilityElement = false
+    accessibilityLabel = nil
+    accessibilityCustomActions = nil
+    accessibilityElements = ProseBlocks.ranges(in: text).map { range in
+      let element = ProseBlockAccessibilityElement(accessibilityContainer: self)
+      element.range = range
+      let block = text.attributedSubstring(from: range)
+      let info = text.attribute(.proseBlock, at: range.location, effectiveRange: nil) as? ProseBlockInfo
+      let content = generateAccessibilityContent(from: block)
+      element.accessibilityLabel = info?.itemLabel ?? content?.label ?? block.string
+      element.accessibilityCustomActions = content?.actions
+      element.accessibilityTraits = info?.isHeader == true ? [.staticText, .header] : .staticText
+      return element
+    }
+  }
+
+  /// A block's frame, in this view's coordinates.
+  func frame(ofProseRange range: NSRange) -> CGRect {
+    let rects = rawSegmentRects(for: range)
+    guard var union = rects.first else { return .zero }
+    for rect in rects.dropFirst() { union = union.union(rect) }
+    return union.offsetBy(dx: textContainerInset.left, dy: textContainerInset.top)
+  }
+
   /// Configure accessibility properties for the text view
   private func configureAccessibility(for attributedString: NSAttributedString) {
+    if isProse {
+      configureProseAccessibility(for: attributedString)
+      return
+    }
+    if let defaults = accessibilityDefaults, accessibilityElements != nil {
+      // A reused view that drew merged prose before: back to the text view's own defaults.
+      accessibilityElements = nil
+      isAccessibilityElement = defaults.isElement
+      accessibilityTraits = defaults.traits
+    }
     // Generate the full accessibility content directly
     if let accessibilityContent = generateAccessibilityContent(from: attributedString) {
       // We have citations, use the generated content
@@ -519,6 +569,27 @@ class ParagraphUIView: UITextView {
 
 // MARK: - UITextViewDelegate
 extension ParagraphUIView: UITextViewDelegate {
+  /// Merged prose keeps a selection inside one block, as when every block was a text view
+  /// of its own: the block where the selection was anchored.
+  func textViewDidChangeSelection(_ textView: UITextView) {
+    defer { lastSelection = textView.selectedRange }
+    let selection = textView.selectedRange
+    guard selection.length > 0, isProse else { return }
+    let blocks = ProseBlocks.ranges(in: textView.attributedText)
+    // The end that stayed put is the anchor; a fresh selection anchors at its start.
+    let anchor: Int
+    if let last = lastSelection, last.length > 0 {
+      anchor = last.location == selection.location ? selection.location : NSMaxRange(selection) - 1
+    } else {
+      anchor = selection.location
+    }
+    guard let block = blocks.first(where: { NSLocationInRange(anchor, $0) }) else { return }
+    let clamped = NSIntersectionRange(selection, block)
+    if clamped != selection, clamped.length > 0 {
+      textView.selectedRange = clamped
+    }
+  }
+
   func textView(_ textView: UITextView, shouldInteractWith URL: URL, in characterRange: NSRange, interaction: UITextItemInteraction) -> Bool {
     self.onUrlTap(URL)
     return false
@@ -563,6 +634,16 @@ fileprivate extension NSMutableAttributedString {
     paragraphStyle.lineSpacing = lineSpacing
     paragraphStyle.alignment = .left
     addAttribute(.paragraphStyle, value: paragraphStyle, range: NSRange(location: 0, length: length))
+  }
+}
+
+/// One block of a merged prose text, for VoiceOver.
+final class ProseBlockAccessibilityElement: UIAccessibilityElement {
+  var range = NSRange(location: 0, length: 0)
+
+  override var accessibilityFrameInContainerSpace: CGRect {
+    get { (accessibilityContainer as? ParagraphUIView)?.frame(ofProseRange: range) ?? .zero }
+    set {}
   }
 }
 #endif
