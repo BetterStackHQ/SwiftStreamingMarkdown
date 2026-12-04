@@ -25,6 +25,41 @@ class ParagraphUIView: UITextView {
 
   private(set) var paragraphContents: NSMutableAttributedString = NSMutableAttributedString()
   private(set) var lineSpacing: CGFloat?
+  /// The selection before the latest change (merged prose keeps selections in one block).
+  fileprivate var lastSelection: NSRange?
+  /// One VoiceOver element per block while this view draws merged prose. Served through the
+  /// container methods below: `UITextView` answers those itself, ignoring `accessibilityElements`.
+  private var proseElements: [ProseBlockAccessibilityElement]?
+
+  override var accessibilityElements: [Any]? {
+    get { proseElements ?? super.accessibilityElements }
+    set { super.accessibilityElements = newValue }
+  }
+
+  override func accessibilityElementCount() -> Int {
+    proseElements?.count ?? super.accessibilityElementCount()
+  }
+
+  override func accessibilityElement(at index: Int) -> Any? {
+    guard let proseElements else { return super.accessibilityElement(at: index) }
+    return proseElements.indices.contains(index) ? proseElements[index] : nil
+  }
+
+  override func index(ofAccessibilityElement element: Any) -> Int {
+    guard let proseElements else { return super.index(ofAccessibilityElement: element) }
+    return proseElements.firstIndex { $0 === element as AnyObject } ?? NSNotFound
+  }
+
+  /// Merged prose is a container of block elements; any other text is the text view's own call.
+  override var isAccessibilityElement: Bool {
+    get { proseElements == nil ? super.isAccessibilityElement : false }
+    set { super.isAccessibilityElement = newValue }
+  }
+  /// Whether this view draws merged prose (`ProseFlowView`): several blocks in one text.
+  var isProse: Bool {
+    let text: NSAttributedString = attributedText
+    return text.length > 0 && text.attribute(.proseBlock, at: 0, effectiveRange: nil) != nil
+  }
   private var activeAnimations: [FadeAnimationData] = []
   private var fadeAnimationDisplayLink: CADisplayLink?
   private var cachedSize: CachedParagraphUIViewSize?
@@ -74,7 +109,39 @@ class ParagraphUIView: UITextView {
       AppAppearance.update(style: traitCollection.userInterfaceStyle)
       // Chip colours are resolved into CGColors at draw time; re-resolve for the new appearance.
       updateInlineCodeChips()
+      updateListMarkers()
     }
+  }
+
+  /// The width merged prose gaps were last rounded for (`ProseBlockRounding`).
+  private var proseRoundingWidth: CGFloat?
+
+  private func roundProseBlocks(width: CGFloat) {
+    guard width > 0, width.isFinite, width != proseRoundingWidth else { return }
+    guard textStorage.length > 0,
+          textStorage.attribute(.proseBaseSpacing, at: 0, effectiveRange: nil) != nil else { return }
+    proseRoundingWidth = width
+    let usable = width - textContainerInset.left - textContainerInset.right - 2 * textContainer.lineFragmentPadding
+    let result = ProseBlockRounding.apply(to: textStorage, width: usable, scale: traitCollection.displayScale)
+    let insets = UIEdgeInsets(top: result.top, left: textContainerInset.left, bottom: result.bottom, right: textContainerInset.right)
+    let insetsChanged = insets != textContainerInset
+    if insetsChanged {
+      textContainerInset = insets
+    }
+    if result.changed || insetsChanged {
+      invalidateCachedSize()
+    }
+  }
+
+  override func sizeThatFits(_ size: CGSize) -> CGSize {
+    roundProseBlocks(width: size.width)
+    let fitted = super.sizeThatFits(size)
+    // Merged prose keeps each block's right margin in its paragraph styles, measured from the
+    // full width; hugging the widest line would narrow the container and take it twice.
+    if proseRoundingWidth != nil, size.width.isFinite {
+      return CGSize(width: size.width, height: fitted.height)
+    }
+    return fitted
   }
 
   override var intrinsicContentSize: CGSize {
@@ -100,6 +167,55 @@ class ParagraphUIView: UITextView {
     }
     invalidateIntrinsicContentSize()
     updateInlineCodeChips()
+    updateListMarkers()
+  }
+
+  // MARK: - List markers (merged prose)
+
+  /// Hosts the bullets, checkboxes and numbers of a merged prose text (`.proseListMarker`).
+  private let listMarkerLayer = CALayer()
+
+  /// The marker layers currently drawn, in text order (tests read these back).
+  var listMarkerLayers: [CALayer] { listMarkerLayer.sublayers ?? [] }
+
+  private func updateListMarkers() {
+    listMarkerLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+    let text: NSAttributedString = attributedText
+    guard text.length > 0 else { return }
+    var markers: [(Int, ProseListMarker)] = []
+    text.enumerateAttribute(.proseListMarker, in: NSRange(location: 0, length: text.length)) { value, range, _ in
+      if let marker = value as? ProseListMarker { markers.append((range.location, marker)) }
+    }
+    guard !markers.isEmpty else { return }
+
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    listMarkerLayer.frame = bounds
+    let scale = window?.screen.scale ?? traitCollection.displayScale
+    for (location, marker) in markers {
+      guard let line = rawSegmentRects(for: NSRange(location: location, length: 1)).first else { continue }
+      // The per-block list rows centre the marker on the middle of the item's first line.
+      let centreY = line.minY + marker.lineFont.lineHeight / 2 + textContainerInset.top
+      let image = ProseListMarkerRenderer.image(for: marker, traits: traitCollection)
+      let size = image.size
+      let x: CGFloat
+      switch marker.kind {
+      case .bullet, .checkbox: x = marker.x + (marker.width - size.width) / 2
+      case .number, .badge: x = marker.x
+      }
+      let sublayer = CALayer()
+      sublayer.contents = image.cgImage
+      sublayer.contentsScale = image.scale
+      // Placed by the marker's own height (a number's line, not its image rounded up) and
+      // snapped to the pixel grid, as SwiftUI placed the row's marker view.
+      sublayer.frame = CGRect(
+        x: ((x + textContainerInset.left) * scale).rounded() / scale,
+        y: ((centreY - marker.height / 2) * scale).rounded() / scale,
+        width: size.width, height: size.height
+      )
+      listMarkerLayer.addSublayer(sublayer)
+    }
+    CATransaction.commit()
   }
 
   // MARK: - Inline code chips
@@ -212,6 +328,10 @@ class ParagraphUIView: UITextView {
     tearDownDisplayLink()
     invalidateCachedSize()
     attributedText = finalString
+    proseRoundingWidth = nil
+    if textContainerInset != .zero, !isProse {
+      textContainerInset = .zero
+    }
 
     configureAccessibility(for: finalString)
 
@@ -288,6 +408,7 @@ class ParagraphUIView: UITextView {
 
     // Beneath every subview's layer (the text canvas included), so chips sit under the glyphs.
     layer.insertSublayer(inlineCodeChipLayer, at: 0)
+    layer.addSublayer(listMarkerLayer)
 
     // Disable drag interaction to prevent crashes related to dragging from a view that might disappear
     textDragInteraction?.isEnabled = false
@@ -350,8 +471,96 @@ class ParagraphUIView: UITextView {
     return AccessibilityContent(label: accessibilityLabel, actions: actions)
   }
 
+  /// Merged prose reads block by block, as when every block was a text view of its own: one
+  /// element per block with that block's label, its list item label, heading trait and
+  /// citation actions.
+  private func configureProseAccessibility(for text: NSAttributedString) {
+    accessibilityLabel = nil
+    accessibilityCustomActions = nil
+    proseElements = ProseBlocks.ranges(in: text).map { range in
+      let element = ProseBlockAccessibilityElement(accessibilityContainer: self)
+      element.range = range
+      let block = text.attributedSubstring(from: range)
+      let info = text.attribute(.proseBlock, at: range.location, effectiveRange: nil) as? ProseBlockInfo
+      let content = generateAccessibilityContent(from: block)
+      element.accessibilityLabel = info?.itemLabel ?? content?.label ?? block.string
+      element.accessibilityCustomActions = content?.actions
+      element.accessibilityTraits = info?.isHeader == true ? [.staticText, .header] : .staticText
+      let links = Self.links(in: text, range: range)
+      let trimmed = block.string.trimmingCharacters(in: .whitespacesAndNewlines)
+      if links.count == 1, (text.string as NSString).substring(with: links[0].range) == trimmed {
+        // A block that is all link is the link, as a text view of its own reads it.
+        element.accessibilityTraits.insert(.link)
+        element.linkRange = links[0].range
+        element.url = links[0].url
+      } else if !links.isEmpty {
+        // A link inside a sentence is reached through the block's links rotor.
+        let linkElements = links.map { link -> ProseBlockAccessibilityElement in
+          let linkElement = ProseBlockAccessibilityElement(accessibilityContainer: self)
+          linkElement.range = link.range
+          linkElement.linkRange = link.range
+          linkElement.url = link.url
+          linkElement.accessibilityLabel = (text.string as NSString).substring(with: link.range)
+          linkElement.accessibilityTraits = .link
+          return linkElement
+        }
+        element.accessibilityCustomRotors = [Self.linksRotor(linkElements)]
+      }
+      return element
+    }
+  }
+
+  private static func links(in text: NSAttributedString, range: NSRange) -> [(range: NSRange, url: URL)] {
+    var links: [(range: NSRange, url: URL)] = []
+    text.enumerateAttribute(.link, in: range) { value, linkRange, _ in
+      if let url = value as? URL ?? (value as? String).flatMap(URL.init(string:)) {
+        links.append((linkRange, url))
+      }
+    }
+    return links
+  }
+
+  private static func linksRotor(_ links: [ProseBlockAccessibilityElement]) -> UIAccessibilityCustomRotor {
+    UIAccessibilityCustomRotor(systemType: .link) { predicate in
+      let current = links.firstIndex { $0 === predicate.currentItem.targetElement }
+      let next: Int
+      switch predicate.searchDirection {
+      case .next: next = current.map { $0 + 1 } ?? 0
+      case .previous: next = current.map { $0 - 1 } ?? links.count - 1
+      @unknown default: return nil
+      }
+      guard links.indices.contains(next) else { return nil }
+      return UIAccessibilityCustomRotorItemResult(targetElement: links[next], targetRange: nil)
+    }
+  }
+
+  /// Opens a merged prose block's link from VoiceOver, as a tap on it would.
+  func activateProseLink(_ url: URL) {
+    onUrlTap(url)
+  }
+
+  /// The first line a range is drawn on, in this view's coordinates.
+  func firstLineFrame(ofProseRange range: NSRange) -> CGRect? {
+    Self.mergingRectsPerLine(rawSegmentRects(for: range)).first?
+      .offsetBy(dx: textContainerInset.left, dy: textContainerInset.top)
+  }
+
+  /// A block's frame, in this view's coordinates.
+  func frame(ofProseRange range: NSRange) -> CGRect {
+    let rects = rawSegmentRects(for: range)
+    guard var union = rects.first else { return .zero }
+    for rect in rects.dropFirst() { union = union.union(rect) }
+    return union.offsetBy(dx: textContainerInset.left, dy: textContainerInset.top)
+  }
+
   /// Configure accessibility properties for the text view
   private func configureAccessibility(for attributedString: NSAttributedString) {
+    if isProse {
+      configureProseAccessibility(for: attributedString)
+      return
+    }
+    // A reused view that drew merged prose before reads as a text view again.
+    proseElements = nil
     // Generate the full accessibility content directly
     if let accessibilityContent = generateAccessibilityContent(from: attributedString) {
       // We have citations, use the generated content
@@ -444,6 +653,27 @@ class ParagraphUIView: UITextView {
 
 // MARK: - UITextViewDelegate
 extension ParagraphUIView: UITextViewDelegate {
+  /// Merged prose keeps a selection inside one block, as when every block was a text view
+  /// of its own: the block where the selection was anchored.
+  func textViewDidChangeSelection(_ textView: UITextView) {
+    defer { lastSelection = textView.selectedRange }
+    let selection = textView.selectedRange
+    guard selection.length > 0, isProse else { return }
+    let blocks = ProseBlocks.ranges(in: textView.attributedText)
+    // The end that stayed put is the anchor; a fresh selection anchors at its start.
+    let anchor: Int
+    if let last = lastSelection, last.length > 0 {
+      anchor = last.location == selection.location ? selection.location : NSMaxRange(selection) - 1
+    } else {
+      anchor = selection.location
+    }
+    guard let block = blocks.first(where: { NSLocationInRange(anchor, $0) }) else { return }
+    let clamped = NSIntersectionRange(selection, block)
+    if clamped != selection, clamped.length > 0 {
+      textView.selectedRange = clamped
+    }
+  }
+
   func textView(_ textView: UITextView, shouldInteractWith URL: URL, in characterRange: NSRange, interaction: UITextItemInteraction) -> Bool {
     self.onUrlTap(URL)
     return false
@@ -489,5 +719,41 @@ fileprivate extension NSMutableAttributedString {
     paragraphStyle.alignment = .left
     addAttribute(.paragraphStyle, value: paragraphStyle, range: NSRange(location: 0, length: length))
   }
+}
+
+/// One block of a merged prose text, for VoiceOver.
+final class ProseBlockAccessibilityElement: UIAccessibilityElement {
+  var range = NSRange(location: 0, length: 0)
+  /// The link this element opens: a block that is all link, or one link of a block.
+  var linkRange: NSRange?
+  var url: URL?
+
+  private var paragraphView: ParagraphUIView? { accessibilityContainer as? ParagraphUIView }
+
+  override var accessibilityFrameInContainerSpace: CGRect {
+    get { paragraphView?.frame(ofProseRange: range) ?? .zero }
+    set {}
+  }
+
+  /// A double-tap lands on the link's first line, where the link is drawn.
+  override var accessibilityActivationPoint: CGPoint {
+    get {
+      guard let linkRange, let view = paragraphView, let first = view.firstLineFrame(ofProseRange: linkRange) else {
+        return CGPoint(x: accessibilityFrame.midX, y: accessibilityFrame.midY)
+      }
+      return UIAccessibility.convertToScreenCoordinates(first, in: view).center
+    }
+    set {}
+  }
+
+  override func accessibilityActivate() -> Bool {
+    guard let url, let view = paragraphView else { return false }
+    view.activateProseLink(url)
+    return true
+  }
+}
+
+private extension CGRect {
+  var center: CGPoint { CGPoint(x: midX, y: midY) }
 }
 #endif

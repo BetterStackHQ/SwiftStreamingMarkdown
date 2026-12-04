@@ -41,22 +41,13 @@ struct UnorderedListView: View {
   func bulletView(forListItem listItem: MarkdownListItem) -> some View {
     ZStack(alignment: .trailing) {
       if let checkbox = listItem.checkbox {
-        Image(systemName: checkbox == .checked ? "checkmark.square.fill" : "square")
-          .resizable()
-          .frame(width: 12, height: 12)
-          .foregroundStyle( Color.Theme.Foreground.Primary.Primary450)
+        ListMarkerViews.symbol(checkbox == .checked ? "checkmark.square.fill" : "square", size: 12)
           .transition(.opacity)
       } else if nestedLevel % 2 == 0 {
-        Image(systemName: "circle.fill")
-          .resizable()
-          .frame(width: 4, height: 4)
-          .foregroundStyle( Color.Theme.Foreground.Primary.Primary450)
+        ListMarkerViews.symbol("circle.fill", size: 4)
           .transition(.opacity)
       } else {
-        Image(systemName: "circle")
-          .resizable()
-          .frame(width: 4, height: 4)
-          .foregroundStyle( Color.Theme.Foreground.Primary.Primary450)
+        ListMarkerViews.symbol("circle", size: 4)
           .transition(.opacity)
       }
     }

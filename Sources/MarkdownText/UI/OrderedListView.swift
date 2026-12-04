@@ -51,15 +51,7 @@ struct OrderedListView: View {
         .font(config.orderedListStyle.textFonts, bold: true)
         .foregroundStyle(config.orderedListStyle.textColor)
     case .badge(let badge):
-      let shape = RoundedRectangle(cornerRadius: badge.cornerRadius, style: .continuous)
-      Text(verbatim: "\(number)")
-        .font(Font(badge.font))
-        .foregroundStyle(badge.textColor)
-        .lineLimit(1)
-        .minimumScaleFactor(0.5)
-        .frame(width: badge.size, height: badge.size)
-        .background(shape.fill(badge.fillColor))
-        .overlay(shape.strokeBorder(badge.borderColor, lineWidth: badge.borderWidth))
+      ListMarkerViews.badge("\(number)", badge)
     }
   }
 }
