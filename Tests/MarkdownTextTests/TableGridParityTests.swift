@@ -62,7 +62,7 @@ final class TableGridParityTests: XCTestCase {
       s([("The connection pool on ", [:]), ("checkout-db", [.font: code, .underlineStyle: NSUnderlineStyle.patternDot.rawValue, .underlineColor: UIColor.clear]), (" was full for 7 minutes, so new requests waited until the 30 s timeout and then failed with a 500", [:])]),
       s([("See the ", [:]), ("runbook", [.font: UIFont.systemFont(ofSize: size + 1), .link: URL(string: "https://example.com")!, .underlineStyle: NSUnderlineStyle.single.rawValue]), (" for the retry limits", [:])]),
       s([("steady after the morning deploy", [:])]),
-      s([("41,200", [:])]),
+      s([("41,200", [:])])
     ]
   }
 
@@ -81,7 +81,7 @@ final class TableGridParityTests: XCTestCase {
           let measurer = TableGridMeasurer()
           let grid = measurer.grid(cells: [[text]], attachments: [[false]], columnMaxWidths: [width], fillWidth: 0, showsColumnDividers: false)
           let oldWidth = min(box.ideal.width, width)
-          let oldHeight = box.heights[min(oldWidth, width)] ?? box.heights[width]!
+          let oldHeight = try XCTUnwrap(box.heights[min(oldWidth, width)] ?? box.heights[width])
           // The column is min(ideal, cap); heights are measured at that column width.
           let measuredOld = oldWidth < width ? box.ideal.height : oldHeight
           let dw = abs(grid.size.width - oldWidth), dh = abs(grid.size.height - measuredOld)

@@ -239,9 +239,9 @@ struct TableGridView: UIViewRepresentable {
 /// snapshot with its colours resolved for the view's appearance.
 final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   private final class TiledLayer: CATiledLayer {
-    override class func fadeDuration() -> CFTimeInterval { 0 }
+    override static func fadeDuration() -> CFTimeInterval { 0 }
   }
-  override class var layerClass: AnyClass { TiledLayer.self }
+  override static var layerClass: AnyClass { TiledLayer.self }
 
   private struct Snapshot {
     var grid: TableGrid = .empty
@@ -260,7 +260,12 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
 
   private let lock = NSLock()
   private var snapshot = Snapshot()
-  private var source: (grid: TableGrid, borderColor: UIColor, headerBackgroundColor: UIColor)?
+  private struct Source {
+    var grid: TableGrid
+    var borderColor: UIColor
+    var headerBackgroundColor: UIColor
+  }
+  private var source: Source?
   var openURL: ((URL) -> Void)?
   private lazy var tap: UITapGestureRecognizer = {
     let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
@@ -272,11 +277,12 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     super.init(frame: frame)
     backgroundColor = .clear
     isOpaque = false
-    let tiled = layer as! CATiledLayer
-    let scale = UIScreen.main.scale
-    tiled.contentsScale = scale
-    tiled.tileSize = CGSize(width: 512 * scale, height: 512 * scale)
-    tiled.levelsOfDetail = 1
+    if let tiled = layer as? CATiledLayer {
+      let scale = UIScreen.main.scale
+      tiled.contentsScale = scale
+      tiled.tileSize = CGSize(width: 512 * scale, height: 512 * scale)
+      tiled.levelsOfDetail = 1
+    }
     addGestureRecognizer(tap)
     isAccessibilityElement = false
   }
@@ -303,7 +309,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
 
   func update(grid: TableGrid, borderColor: UIColor, headerBackgroundColor: UIColor, fadesInNewCells: Bool = false) {
     let old = lock.withLock { snapshot.grid }
-    source = (grid, borderColor, headerBackgroundColor)
+    source = Source(grid: grid, borderColor: borderColor, headerBackgroundColor: headerBackgroundColor)
     var fades = fadesInNewCells
     if #unavailable(iOS 18) { fades = false }  // the transition fades only from iOS 18
     let wasFading = !appeared.isEmpty
@@ -666,7 +672,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     }
   }
 
-  private func linkElements(in text: NSAttributedString, frame: CGRect, offset: CGFloat, container: Any) -> [Any] {
+  private func linkElements(in text: NSAttributedString, frame: CGRect, offset: CGFloat, container: UIAccessibilityElement) -> [UIAccessibilityElement] {
     var ranges: [(NSRange, URL)] = []
     text.enumerateAttribute(tableLinkKey, in: NSRange(location: 0, length: text.length)) { value, range, _ in
       if let url = (value as? URL) ?? (value as? String).flatMap(URL.init(string:)) { ranges.append((range, url)) }
