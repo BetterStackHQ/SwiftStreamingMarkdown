@@ -234,7 +234,7 @@ struct TableGridView: UIViewRepresentable {
   }
 }
 
-/// One view per table. Its pixels are drawn in square strips on a background queue, from an
+/// One view per table. Its pixels are drawn in strips on a background queue, from an
 /// immutable snapshot taken on the main thread (layout, resolved colours, scale), and shown by
 /// plain layers. Only strips on screen or within `stripMargin` of it keep an image, so a long
 /// chat of tables keeps no bitmap for what is scrolled away; strips that scroll back in are
@@ -257,7 +257,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     var underlineFallback: UIColor = .black
   }
 
-  /// A strip's place in the grid of `stripSide`-point squares.
+  /// A strip's place in the grid of `stripSize` rectangles.
   private struct StripKey: Hashable {
     let column: Int
     let row: Int
@@ -295,8 +295,10 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     var isDrawing = false
   }
 
-  /// Strip side in points; strips this far from the screen keep their images.
-  static let stripSide: CGFloat = 256, stripMargin: CGFloat = 256
+  /// Strip size in points; strips within `stripMargin` of the screen keep their images. Strips
+  /// sit where the tiled layer's 512-point tiles sat: text drawn into a bitmap that starts
+  /// elsewhere (256 pt in, across or down) came out a fraction of a pixel off the tiled layer's.
+  static let stripSize = CGSize(width: 512, height: 512), stripMargin: CGFloat = 256
   private static let drawingQueue: OperationQueue = {
     let queue = OperationQueue()
     queue.name = "SwiftStreamingMarkdown.tableStrips"
@@ -448,15 +450,18 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   private func stripKeys(in rect: CGRect) -> [StripKey] {
     let area = rect.intersection(bounds)
     guard !area.isNull, !area.isEmpty else { return [] }
-    let side = Self.stripSide
-    let columns = Int((area.minX / side).rounded(.down))...Int(((area.maxX / side).rounded(.up)) - 1)
-    let rows = Int((area.minY / side).rounded(.down))...Int(((area.maxY / side).rounded(.up)) - 1)
+    let size = Self.stripSize
+    let columns = Int((area.minX / size.width).rounded(.down))...Int(((area.maxX / size.width).rounded(.up)) - 1)
+    let rows = Int((area.minY / size.height).rounded(.down))...Int(((area.maxY / size.height).rounded(.up)) - 1)
     return rows.flatMap { row in columns.map { StripKey(column: $0, row: row) } }
   }
 
   private func stripFrame(_ key: StripKey) -> CGRect {
-    let side = Self.stripSide
-    return CGRect(x: CGFloat(key.column) * side, y: CGFloat(key.row) * side, width: side, height: side).intersection(bounds)
+    // Whole squares even at the table's edges, the part past the edge left clear: a strip a
+    // fraction of a point tall (162.333 pt for 487 px at 3x) got its image filtered as if scaled
+    // by a hair, which softened text edges.
+    let size = Self.stripSize
+    return CGRect(x: CGFloat(key.column) * size.width, y: CGFloat(key.row) * size.height, width: size.width, height: size.height)
   }
 
   /// Marks what changed in `rect` for redrawing; strips keep showing their old image until the
@@ -476,7 +481,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     if near || !strips.isEmpty { updateStrips() }
   }
 
-  /// Keeps a strip for each square on screen or within `stripMargin` of it, drops the others
+  /// Keeps a strip for each part of the grid on screen or within `stripMargin` of it, drops the others
   /// and draws those whose image is missing or out of date.
   private func updateStrips() {
     guard let window, offScreenLayer == nil, bounds.width > 0, bounds.height > 0 else {
