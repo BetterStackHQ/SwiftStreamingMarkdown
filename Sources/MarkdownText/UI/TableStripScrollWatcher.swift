@@ -6,6 +6,17 @@
 #if canImport(UIKit)
 import UIKit
 
+extension OperationQueue {
+  /// Where table strips are drawn, two at a time.
+  static let tableStrips: OperationQueue = {
+    let queue = OperationQueue()
+    queue.name = "SwiftStreamingMarkdown.tableStrips"
+    queue.qualityOfService = .userInitiated
+    queue.maxConcurrentOperationCount = 2
+    return queue
+  }()
+}
+
 /// Tells the tables inside a scroll view when it scrolls or its content changes size, with one
 /// observation per scroll view however many tables it holds.
 final class StripScrollWatcher: NSObject {

@@ -299,13 +299,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   /// sit where the tiled layer's 512-point tiles sat: text drawn into a bitmap that starts
   /// elsewhere (256 pt in, across or down) came out a fraction of a pixel off the tiled layer's.
   static let stripSize = CGSize(width: 512, height: 512), stripMargin: CGFloat = 256
-  private static let drawingQueue: OperationQueue = {
-    let queue = OperationQueue()
-    queue.name = "SwiftStreamingMarkdown.tableStrips"
-    queue.qualityOfService = .userInitiated
-    queue.maxConcurrentOperationCount = 2
-    return queue
-  }()
+  private static let drawingQueue = OperationQueue.tableStrips
   private let shared = Shared()
   private var strips: [StripKey: Strip] = [:]
   private var watchers: [StripScrollWatcher] = []
@@ -504,7 +498,12 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
         strips[key] = strip
         return strip
       }()
-      if strip.drawnVersion != shared.version(of: key) || strip.drawnFrame != stripFrame(key) { draw(key, strip) }
+      guard strip.drawnVersion != shared.version(of: key) || strip.drawnFrame != stripFrame(key) else { continue }
+      // A strip on screen with nothing drawn yet (after a jump, or as the chat opens) is drawn
+      // at once, else it shows blank; strips with an older image or in the margin wait.
+      if strip.drawnVersion < 0, stripFrame(key).intersects(onScreen) {
+        show(Self.renderStrip(shared.snapshot, frame: stripFrame(key)), version: shared.version(of: key), frame: stripFrame(key), on: strip)
+      } else { draw(key, strip) }
     }
   }
 
@@ -525,29 +524,38 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
         DispatchQueue.main.async { MainActor.assumeIsolated { self?.finish(key, frame: frame, version: nil, image: nil) } }
         return
       }
-      let format = UIGraphicsImageRendererFormat()
-      format.scale = snap.scale
-      format.opaque = false
-      format.preferredRange = .standard
-      let image = UIGraphicsImageRenderer(bounds: frame, format: format).image { context in
-        Self.drawTable(snap, in: frame, context: context.cgContext)
-      }.cgImage
+      let image = Self.renderStrip(snap, frame: frame)
       DispatchQueue.main.async { MainActor.assumeIsolated { self?.finish(key, frame: frame, version: version, image: image) } }
     }
+  }
+
+  /// One strip's pixels, from values captured on the main thread only.
+  private nonisolated static func renderStrip(_ snap: Snapshot, frame: CGRect) -> CGImage? {
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = snap.scale
+    format.opaque = false
+    format.preferredRange = .standard
+    return UIGraphicsImageRenderer(bounds: frame, format: format).image { context in
+      drawTable(snap, in: frame, context: context.cgContext)
+    }.cgImage
+  }
+
+  private func show(_ image: CGImage?, version: Int, frame: CGRect, on strip: Strip) {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    strip.layer.frame = frame
+    strip.layer.contentsScale = contentScaleFactor
+    strip.layer.contents = image
+    CATransaction.commit()
+    strip.drawnVersion = version
+    strip.drawnFrame = frame
   }
 
   private func finish(_ key: StripKey, frame: CGRect, version: Int?, image: CGImage?) {
     guard let strip = strips[key] else { return }
     strip.isDrawing = false
     if let version, let image, frame == stripFrame(key), version > strip.drawnVersion || frame != strip.drawnFrame {
-      CATransaction.begin()
-      CATransaction.setDisableActions(true)
-      strip.layer.frame = frame
-      strip.layer.contentsScale = contentScaleFactor
-      strip.layer.contents = image
-      CATransaction.commit()
-      strip.drawnVersion = version
-      strip.drawnFrame = frame
+      show(image, version: version, frame: frame, on: strip)
     }
     if strip.drawnVersion != shared.version(of: key) || strip.drawnFrame != stripFrame(key) { draw(key, strip) }
   }
