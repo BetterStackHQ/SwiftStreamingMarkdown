@@ -359,6 +359,37 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   override func didMoveToWindow() {
     super.didMoveToWindow()
     if window == nil { fadeLink?.invalidate(); fadeLink = nil } else { updateFadeLink() }
+    drawWholeTableOffScreen()
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    drawWholeTableOffScreen()
+  }
+
+  /// A window without a scene, such as a snapshot test's, is never drawn by the render server.
+  /// `drawHierarchy(in:afterScreenUpdates:)` captures it by moving the views into a window of
+  /// its own for a moment, too briefly for the tiled layer's tiles to arrive, so the table
+  /// came out blank. A view that has been in such a window draws the whole table at once into
+  /// a plain layer on top, and keeps it current from then on. In the app every window has a
+  /// scene, so this layer is never made there.
+  private var offScreenLayer: CALayer?
+
+  private func drawWholeTableOffScreen() {
+    guard offScreenLayer != nil || (window != nil && window?.windowScene == nil) else { return }
+    guard bounds.width > 0, bounds.height > 0 else { return }
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = contentScaleFactor
+    format.opaque = false
+    let image = UIGraphicsImageRenderer(bounds: bounds, format: format).image { _ in draw(bounds) }
+    let overlay = offScreenLayer ?? CALayer()
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    overlay.frame = bounds
+    overlay.contentsScale = contentScaleFactor
+    overlay.contents = image.cgImage
+    if offScreenLayer == nil { layer.addSublayer(overlay); offScreenLayer = overlay }
+    CATransaction.commit()
   }
 
   private func rebuild(changedFrom old: TableGrid? = nil) {
@@ -379,6 +410,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     } else {
       setNeedsDisplay()
     }
+    drawWholeTableOffScreen()
   }
 
   /// The part of the table that differs, so a streamed row redraws only itself and the rule
