@@ -234,15 +234,16 @@ struct TableGridView: UIViewRepresentable {
   }
 }
 
-/// A tiled layer draws only the part of the table on screen, so a long chat of tables keeps
-/// no bitmap for what is scrolled away; tiles are drawn off the main thread from an immutable
-/// snapshot with its colours resolved for the view's appearance.
+/// One view per table. Its pixels are drawn in square strips on a background queue, from an
+/// immutable snapshot taken on the main thread (layout, resolved colours, scale), and shown by
+/// plain layers. Only strips on screen or within `stripMargin` of it keep an image, so a long
+/// chat of tables keeps no bitmap for what is scrolled away; strips that scroll back in are
+/// drawn again.
+///
+/// It is not a `CATiledLayer`: text drawn in a tiled layer's tiles let Core Animation's tile
+/// thread commit, and that commit laid out the keyboard's window (`UITextEffectsWindow`) off the
+/// main thread, which crashes. A plain tiled view drawing text with Core Text alone did the same.
 final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
-  private final class TiledLayer: CATiledLayer {
-    override static func fadeDuration() -> CFTimeInterval { 0 }
-  }
-  override static var layerClass: AnyClass { TiledLayer.self }
-
   private struct Snapshot {
     var grid: TableGrid = .empty
     var drawn: [[NSAttributedString]] = []
@@ -250,16 +251,71 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     var headerBackgroundColor: UIColor = .clear
     /// When each cell first showed while new cells fade in (media time), else nil.
     var appeared: [[CFTimeInterval?]] = []
+    /// The view's scale and the underline colour for text without its own, read on the main
+    /// thread: strips draw on a background queue, where UIKit must not be asked.
+    var scale: CGFloat = 1
+    var underlineFallback: UIColor = .black
   }
+
+  /// A strip's place in the grid of `stripSide`-point squares.
+  private struct StripKey: Hashable {
+    let column: Int
+    let row: Int
+  }
+
+  /// What the main thread and the drawing queue share, behind one lock: the snapshot strips are
+  /// drawn from, each strip's version (bumped whenever its pixels change) and the strips still
+  /// wanted, so a strip that scrolled away before its turn isn't drawn.
+  private final class Shared: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _snapshot = Snapshot()
+    private var versions: [StripKey: Int] = [:]
+    private var wanted: Set<StripKey> = []
+
+    var snapshot: Snapshot {
+      get { lock.withLock { _snapshot } }
+      set { lock.withLock { _snapshot = newValue } }
+    }
+    func version(of key: StripKey) -> Int { lock.withLock { versions[key, default: 0] } }
+    func bump(_ keys: [StripKey]) {
+      lock.withLock { for key in keys { versions[key, default: 0] += 1 } }
+    }
+    func setWanted(_ keys: Set<StripKey>) { lock.withLock { wanted = keys } }
+    /// The snapshot and the strip's version, or nil when the strip is no longer wanted.
+    func work(for key: StripKey) -> (Snapshot, Int)? {
+      lock.withLock { wanted.contains(key) ? (_snapshot, versions[key, default: 0]) : nil }
+    }
+  }
+
+  /// A strip on screen: its layer and what its image shows.
+  private final class Strip {
+    let layer = CALayer()
+    var drawnVersion = -1
+    var drawnFrame = CGRect.null
+    var isDrawing = false
+  }
+
+  /// Strip side in points; strips this far from the screen keep their images.
+  static let stripSide: CGFloat = 256, stripMargin: CGFloat = 256
+  private static let drawingQueue: OperationQueue = {
+    let queue = OperationQueue()
+    queue.name = "SwiftStreamingMarkdown.tableStrips"
+    queue.qualityOfService = .userInitiated
+    queue.maxConcurrentOperationCount = 2
+    return queue
+  }()
+  private let shared = Shared()
+  private var strips: [StripKey: Strip] = [:]
+  private var watchers: [StripScrollWatcher] = []
+  /// This view's frame in each watched scroll view's coordinates, worked out when first needed.
+  var framesInScrollViews: [ObjectIdentifier: CGRect] = [:]
 
   /// The fade of `fadeInTextTransition(attributedString:)`: glyph i eases in over 0.2 s,
   /// starting 0.02 s after glyph i - 1, from the moment the cell appears.
-  static let glyphDelay: CFTimeInterval = 0.02, glyphDuration: CFTimeInterval = 0.2
+  nonisolated static let glyphDelay: CFTimeInterval = 0.02, glyphDuration: CFTimeInterval = 0.2
   private var appeared: [[CFTimeInterval?]] = []
   private var fadeLink: CADisplayLink?
 
-  private let lock = NSLock()
-  private var snapshot = Snapshot()
   private struct Source {
     var grid: TableGrid
     var borderColor: UIColor
@@ -277,22 +333,16 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     super.init(frame: frame)
     backgroundColor = .clear
     isOpaque = false
-    if let tiled = layer as? CATiledLayer {
-      let scale = UIScreen.main.scale
-      tiled.contentsScale = scale
-      tiled.tileSize = CGSize(width: 512 * scale, height: 512 * scale)
-      tiled.levelsOfDetail = 1
-    }
     addGestureRecognizer(tap)
     isAccessibilityElement = false
   }
 
   // SwiftUI can hand the view a size a hair under a whole pixel (292.66666666666663 pt for
-  // 878 px at 3x). The tiled layer then backs it with one pixel row or column fewer and
-  // stretches that bitmap over the view, which moved every row below the first by a pixel.
-  // Snapping the size to whole pixels keeps the bitmap the view's size.
-  override var frame: CGRect { didSet { snapSizeToPixels() } }
-  override var bounds: CGRect { didSet { snapSizeToPixels() } }
+  // 878 px at 3x). A bitmap one pixel row or column short of the view is stretched over it,
+  // which moved every row below the first by a pixel. Snapping the size to whole pixels keeps
+  // the strips' bitmaps the size of what they cover.
+  override var frame: CGRect { didSet { snapSizeToPixels(); framesInScrollViews = [:] } }
+  override var bounds: CGRect { didSet { snapSizeToPixels(); framesInScrollViews = [:] } }
 
   private func snapSizeToPixels() {
     let scale = contentScaleFactor
@@ -308,7 +358,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
   func update(grid: TableGrid, borderColor: UIColor, headerBackgroundColor: UIColor, fadesInNewCells: Bool = false) {
-    let old = lock.withLock { snapshot.grid }
+    let old = shared.snapshot.grid
     source = Source(grid: grid, borderColor: borderColor, headerBackgroundColor: headerBackgroundColor)
     var fades = fadesInNewCells
     if #unavailable(iOS 18) { fades = false }  // the transition fades only from iOS 18
@@ -328,7 +378,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
 
   /// Fading cells, by frame; empty once every glyph is fully shown.
   private func fadingFrames(at now: CFTimeInterval) -> [CGRect] {
-    let grid = lock.withLock { snapshot.grid }
+    let grid = shared.snapshot.grid
     var frames: [CGRect] = []
     for (r, row) in appeared.enumerated() where r < grid.rows.count {
       for (c, start) in row.enumerated() where c < grid.rows[r].count {
@@ -365,20 +415,144 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   override func didMoveToWindow() {
     super.didMoveToWindow()
     if window == nil { fadeLink?.invalidate(); fadeLink = nil } else { updateFadeLink() }
+    for watcher in watchers { watcher.remove(self) }
+    watchers = []
+    framesInScrollViews = [:]
+    if window != nil {
+      var ancestor = superview
+      while let view = ancestor {
+        if let scrollView = view as? UIScrollView { watchers.append(StripScrollWatcher.watcher(for: scrollView, adding: self)) }
+        ancestor = view.superview
+      }
+    }
+    if shared.snapshot.scale != contentScaleFactor { rebuild() }
     drawWholeTableOffScreen()
+    updateStrips()
   }
 
   override func layoutSubviews() {
     super.layoutSubviews()
+    framesInScrollViews = [:]
     drawWholeTableOffScreen()
+    updateStrips()
+  }
+
+  // MARK: Strips
+
+  /// The view's own layer draws nothing: its strips' layers show the table.
+  override func display(_ layer: CALayer) {}
+
+  override func setNeedsDisplay() { invalidate(bounds) }
+  override func setNeedsDisplay(_ rect: CGRect) { invalidate(rect) }
+
+  private func stripKeys(in rect: CGRect) -> [StripKey] {
+    let area = rect.intersection(bounds)
+    guard !area.isNull, !area.isEmpty else { return [] }
+    let side = Self.stripSide
+    let columns = Int((area.minX / side).rounded(.down))...Int(((area.maxX / side).rounded(.up)) - 1)
+    let rows = Int((area.minY / side).rounded(.down))...Int(((area.maxY / side).rounded(.up)) - 1)
+    return rows.flatMap { row in columns.map { StripKey(column: $0, row: row) } }
+  }
+
+  private func stripFrame(_ key: StripKey) -> CGRect {
+    let side = Self.stripSide
+    return CGRect(x: CGFloat(key.column) * side, y: CGFloat(key.row) * side, width: side, height: side).intersection(bounds)
+  }
+
+  /// Marks what changed in `rect` for redrawing; strips keep showing their old image until the
+  /// new one is drawn, so nothing goes blank in between.
+  private func invalidate(_ rect: CGRect) {
+    shared.bump(stripKeys(in: rect))
+    updateStrips()
+  }
+
+  /// Called by a watched scroll view as it scrolls: strips are made and dropped only when this
+  /// view is near the screen or holds strips.
+  func scrollViewDidMove(_ scrollView: UIScrollView) {
+    let id = ObjectIdentifier(scrollView)
+    let frame = framesInScrollViews[id] ?? convert(bounds, to: scrollView)
+    framesInScrollViews[id] = frame
+    let near = frame.intersects(scrollView.bounds.insetBy(dx: -Self.stripMargin, dy: -Self.stripMargin))
+    if near || !strips.isEmpty { updateStrips() }
+  }
+
+  /// Keeps a strip for each square on screen or within `stripMargin` of it, drops the others
+  /// and draws those whose image is missing or out of date.
+  private func updateStrips() {
+    guard let window, offScreenLayer == nil, bounds.width > 0, bounds.height > 0 else {
+      dropStrips()
+      return
+    }
+    let onScreen = convert(window.bounds, from: window)
+    let wanted = Set(stripKeys(in: onScreen.insetBy(dx: -Self.stripMargin, dy: -Self.stripMargin)))
+    shared.setWanted(wanted)
+    for (key, strip) in strips where !wanted.contains(key) {
+      strip.layer.removeFromSuperlayer()
+      strips[key] = nil
+    }
+    for key in wanted {
+      let strip = strips[key] ?? {
+        let strip = Strip()
+        strip.layer.contentsScale = contentScaleFactor
+        strip.layer.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
+        layer.addSublayer(strip.layer)
+        strips[key] = strip
+        return strip
+      }()
+      if strip.drawnVersion != shared.version(of: key) || strip.drawnFrame != stripFrame(key) { draw(key, strip) }
+    }
+  }
+
+  private func dropStrips() {
+    shared.setWanted([])
+    for strip in strips.values { strip.layer.removeFromSuperlayer() }
+    strips = [:]
+  }
+
+  /// Draws a strip on the drawing queue from the shared snapshot; the image is shown only if
+  /// the strip still covers the same frame and nothing newer is showing.
+  private func draw(_ key: StripKey, _ strip: Strip) {
+    guard !strip.isDrawing else { return }
+    strip.isDrawing = true
+    let frame = stripFrame(key), shared = shared
+    Self.drawingQueue.addOperation { [weak self] in
+      guard let (snap, version) = shared.work(for: key) else {
+        DispatchQueue.main.async { MainActor.assumeIsolated { self?.finish(key, frame: frame, version: nil, image: nil) } }
+        return
+      }
+      let format = UIGraphicsImageRendererFormat()
+      format.scale = snap.scale
+      format.opaque = false
+      format.preferredRange = .standard
+      let image = UIGraphicsImageRenderer(bounds: frame, format: format).image { context in
+        Self.drawTable(snap, in: frame, context: context.cgContext)
+      }.cgImage
+      DispatchQueue.main.async { MainActor.assumeIsolated { self?.finish(key, frame: frame, version: version, image: image) } }
+    }
+  }
+
+  private func finish(_ key: StripKey, frame: CGRect, version: Int?, image: CGImage?) {
+    guard let strip = strips[key] else { return }
+    strip.isDrawing = false
+    if let version, let image, frame == stripFrame(key), version > strip.drawnVersion || frame != strip.drawnFrame {
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      strip.layer.frame = frame
+      strip.layer.contentsScale = contentScaleFactor
+      strip.layer.contents = image
+      CATransaction.commit()
+      strip.drawnVersion = version
+      strip.drawnFrame = frame
+    }
+    if strip.drawnVersion != shared.version(of: key) || strip.drawnFrame != stripFrame(key) { draw(key, strip) }
   }
 
   /// A window without a scene, such as a snapshot test's, is never drawn by the render server.
   /// `drawHierarchy(in:afterScreenUpdates:)` captures it by moving the views into a window of
-  /// its own for a moment, too briefly for the tiled layer's tiles to arrive, so the table
-  /// came out blank. A view that has been in such a window draws the whole table at once into
-  /// a plain layer on top, and keeps it current from then on. In the app every window has a
-  /// scene, so this layer is never made there.
+  /// its own for a moment, too briefly for strips drawn on the drawing queue to arrive, so the
+  /// table came out blank. A view that has been in such a window draws the whole table at once
+  /// into a plain layer instead of strips, and keeps it current from then on. In the app every
+  /// window has a scene, so this layer is never made there.
   private var offScreenLayer: CALayer?
 
   private func drawWholeTableOffScreen() {
@@ -394,7 +568,11 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     overlay.frame = bounds
     overlay.contentsScale = contentScaleFactor
     overlay.contents = image.cgImage
-    if offScreenLayer == nil { layer.addSublayer(overlay); offScreenLayer = overlay }
+    if offScreenLayer == nil {
+      layer.addSublayer(overlay)
+      offScreenLayer = overlay
+      dropStrips()
+    }
     CATransaction.commit()
   }
 
@@ -407,9 +585,11 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
       drawn: drawn,
       borderColor: source.borderColor.resolvedColor(with: traits),
       headerBackgroundColor: source.headerBackgroundColor.resolvedColor(with: traits),
-      appeared: appeared
+      appeared: appeared,
+      scale: contentScaleFactor,
+      underlineFallback: UIColor.label.resolvedColor(with: traits)
     )
-    lock.withLock { snapshot = next }
+    shared.snapshot = next
     accessibilityElements = nil
     if let old, let dirty = Self.changedRect(from: old, to: source.grid) {
       if !dirty.isEmpty { setNeedsDisplay(dirty) }
@@ -439,7 +619,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     return dirty.isNull ? .zero : dirty.insetBy(dx: 0, dy: -1)
   }
 
-  /// Dynamic colours are fixed for the appearance here, since tiles draw off the main thread.
+  /// Dynamic colours are fixed for the appearance here, since strips draw off the main thread.
   private static func resolved(_ text: NSAttributedString, with traits: UITraitCollection, rightToLeft: Bool) -> NSAttributedString {
     let result = NSMutableAttributedString(attributedString: text)
     let range = NSRange(location: 0, length: result.length)
@@ -459,10 +639,15 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     return result
   }
 
+  /// The whole table drawn at once into the current context: what the strips show.
   override func draw(_ rect: CGRect) {
-    let snap = lock.withLock { snapshot }
-    let grid = snap.grid
     guard let context = UIGraphicsGetCurrentContext() else { return }
+    Self.drawTable(shared.snapshot, in: rect, context: context)
+  }
+
+  /// Draws the part of the table in `rect` from `snap` alone, on any thread.
+  private nonisolated static func drawTable(_ snap: Snapshot, in rect: CGRect, context: CGContext) {
+    let grid = snap.grid
     if snap.headerBackgroundColor.cgColor.alpha > 0, rect.intersects(grid.headerFrame) {
       context.setFillColor(snap.headerBackgroundColor.cgColor)
       context.fill(grid.headerFrame)
@@ -473,7 +658,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
         if index < snap.appeared.count, col < snap.appeared[index].count, let start = snap.appeared[index][col] {
           text = Self.faded(text, elapsed: CACurrentMediaTime() - start)
         }
-        Self.draw(text, in: cell.textFrame, scale: contentScaleFactor)
+        Self.draw(text, in: cell.textFrame, scale: snap.scale, underlineFallback: snap.underlineFallback)
       }
     }
     context.setFillColor(snap.borderColor.cgColor)
@@ -484,7 +669,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
 
   /// `text` with each glyph's colours at the fade's opacity `elapsed` seconds after it appeared
   /// (SwiftUI's ease-out curve), or `text` itself once fully shown.
-  static func faded(_ text: NSAttributedString, elapsed: CFTimeInterval) -> NSAttributedString {
+  nonisolated static func faded(_ text: NSAttributedString, elapsed: CFTimeInterval) -> NSAttributedString {
     let total = Double(max(text.length - 1, 0)) * glyphDelay + glyphDuration
     guard elapsed < total else { return text }
     let result = NSMutableAttributedString(attributedString: text)
@@ -507,7 +692,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   }
 
   /// `UnitCurve.easeOut`: the cubic Bézier (0, 0) (0.58, 1) (1, 1), y for x.
-  static func easeOut(_ x: Double) -> Double {
+  nonisolated static func easeOut(_ x: Double) -> Double {
     guard x > 0 else { return 0 }
     guard x < 1 else { return 1 }
     let (x1, y1, x2, y2) = (0.0, 0.0, 0.58, 1.0)
@@ -523,7 +708,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   /// Draws `text` where `Text` puts it: `Text` sets its first baseline on a whole pixel,
   /// `draw(with:)` leaves it fractional, so the text is moved by the difference. Underlines are
   /// drawn here from the font's own underline metrics, as `Text` draws them; TextKit's sit lower.
-  static func draw(_ text: NSAttributedString, in frame: CGRect, scale: CGFloat) {
+  nonisolated static func draw(_ text: NSAttributedString, in frame: CGRect, scale: CGFloat, underlineFallback: UIColor) {
     guard text.length > 0 else { return }
     let all = NSRange(location: 0, length: text.length)
     var ascender: CGFloat = 0
@@ -553,7 +738,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     guard let context = UIGraphicsGetCurrentContext() else { return }
     for range in underlined {
       let attributes = text.attributes(at: range.location, effectiveRange: nil)
-      let color = (attributes[.underlineColor] ?? attributes[.foregroundColor]) as? UIColor ?? .label
+      let color = (attributes[.underlineColor] ?? attributes[.foregroundColor]) as? UIColor ?? underlineFallback
       let glyphRange = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
       manager.enumerateLineFragments(forGlyphRange: glyphRange) { line, _, _, lineGlyphs, _ in
         let part = NSIntersectionRange(lineGlyphs, glyphRange)
@@ -587,7 +772,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   // MARK: Links
 
   private func link(at point: CGPoint) -> URL? {
-    let snap = lock.withLock { snapshot }
+    let snap = shared.snapshot
     for (index, frame) in snap.grid.rowFrames.enumerated() where frame.contains(point) {
       for (col, cell) in snap.grid.rows[index].enumerated() where !cell.isAttachment && cell.frame.contains(point) {
         let text = snap.drawn[index][col]
@@ -632,7 +817,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   override var accessibilityElements: [Any]? {
     get {
       if let cached = super.accessibilityElements { return cached }
-      let snap = lock.withLock { snapshot }
+      let snap = shared.snapshot
       let scale = contentScaleFactor
       func ceiled(_ v: CGFloat) -> CGFloat { (v * scale).rounded(.up) / scale }
       var elements: [Any] = []
