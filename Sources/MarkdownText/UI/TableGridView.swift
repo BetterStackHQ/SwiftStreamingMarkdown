@@ -7,38 +7,6 @@
 import SwiftUI
 import UIKit
 
-/// A table's geometry, worked out once from its cell strings: the same column widths, row
-/// heights and text frames the per-cell SwiftUI grid (`TableLayout` with one `Text` per cell)
-/// arrives at, so the table can be drawn by a single view (`TableGridView`).
-struct TableGrid {
-  struct Cell {
-    /// The string as drawn: the cell's runs with the table's text colour where a run has none.
-    let text: NSAttributedString
-    /// Where the text sits (the cell minus its padding), in the grid's coordinates.
-    let textFrame: CGRect
-    /// The whole cell, padding included.
-    let frame: CGRect
-    /// Cells holding attachments (citation chips, LaTeX, images) are not drawn by the grid:
-    /// `TableView` places today's `ParagraphView` over them.
-    let isAttachment: Bool
-    /// "Row r of R, Column c of C", what VoiceOver reads after the text.
-    let position: String
-  }
-
-  let size: CGSize
-  /// Row 0 is the header row.
-  let rows: [[Cell]]
-  let rowFrames: [CGRect]
-  /// Rules between rows and, when the style has them, between columns.
-  let borders: [CGRect]
-  let headerFrame: CGRect
-  /// Right-to-left layout: the first column on the right and text aligned right, as the
-  /// per-cell grid lays out under `layoutDirection == .rightToLeft`.
-  var rightToLeft = false
-
-  static let empty = TableGrid(size: .zero, rows: [], rowFrames: [], borders: [], headerFrame: .zero)
-}
-
 /// Measures cell strings with TextKit, the way the per-cell grid's `Text` views size
 /// themselves, and keeps the measurements of the last two `grid` calls: a re-render (the
 /// viewport width arriving, another streamed row) only measures what is new, and a string
@@ -318,6 +286,8 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     var headerBackgroundColor: UIColor
   }
   private var source: Source?
+  /// What the last update marked for redrawing, in the view's coordinates (tests read it).
+  private(set) var lastInvalidated = CGRect.null
   var openURL: ((URL) -> Void)?
   private lazy var tap: UITapGestureRecognizer = {
     let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
@@ -354,7 +324,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
   func update(grid: TableGrid, borderColor: UIColor, headerBackgroundColor: UIColor, fadesInNewCells: Bool = false) {
-    let old = shared.snapshot.grid
+    let old = shared.snapshot
     source = Source(grid: grid, borderColor: borderColor, headerBackgroundColor: headerBackgroundColor)
     var fades = fadesInNewCells
     if #unavailable(iOS 18) { fades = false }  // the transition fades only from iOS 18
@@ -451,16 +421,18 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   }
 
   private func stripFrame(_ key: StripKey) -> CGRect {
-    // Whole squares even at the table's edges, the part past the edge left clear: a strip a
-    // fraction of a point tall (162.333 pt for 487 px at 3x) got its image filtered as if scaled
-    // by a hair, which softened text edges.
-    let size = Self.stripSize
+    // Cut at the table's edges, rounded up to a whole point, so a short table keeps a short
+    // image. A strip cut at a fraction of a point (162.333 pt for 487 px at 3x) had its image
+    // filtered as if scaled by a hair, which softened text edges.
+    let size = Self.stripSize, edge = CGRect(x: 0, y: 0, width: bounds.width.rounded(.up), height: bounds.height.rounded(.up))
     return CGRect(x: CGFloat(key.column) * size.width, y: CGFloat(key.row) * size.height, width: size.width, height: size.height)
+      .intersection(edge)
   }
 
   /// Marks what changed in `rect` for redrawing; strips keep showing their old image until the
   /// new one is drawn, so nothing goes blank in between.
   private func invalidate(_ rect: CGRect) {
+    lastInvalidated = lastInvalidated.union(rect)
     shared.bump(stripKeys(in: rect))
     updateStrips()
   }
@@ -554,7 +526,10 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   private func finish(_ key: StripKey, frame: CGRect, version: Int?, image: CGImage?) {
     guard let strip = strips[key] else { return }
     strip.isDrawing = false
-    if let version, let image, frame == stripFrame(key), version > strip.drawnVersion || frame != strip.drawnFrame {
+    // A newer drawing shows even if the table has grown since: it is right for the part it
+    // covers, and the strip is drawn again below until it covers the whole of it.
+    let current = frame == stripFrame(key)
+    if let version, let image, version > strip.drawnVersion || (current && frame != strip.drawnFrame) {
       show(image, version: version, frame: frame, on: strip)
     }
     if strip.drawnVersion != shared.version(of: key) || strip.drawnFrame != stripFrame(key) { draw(key, strip) }
@@ -589,7 +564,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     CATransaction.commit()
   }
 
-  private func rebuild(changedFrom old: TableGrid? = nil) {
+  private func rebuild(changedFrom old: Snapshot? = nil) {
     guard let source else { return }
     let traits = traitCollection
     let drawn = source.grid.rows.map { $0.map { Self.resolved($0.text, with: traits, rightToLeft: source.grid.rightToLeft) } }
@@ -604,7 +579,8 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     )
     shared.snapshot = next
     accessibilityElements = nil
-    if let old, let dirty = Self.changedRect(from: old, to: source.grid) {
+    lastInvalidated = .null
+    if let old, let dirty = Self.changedRect(from: old, to: next) {
       if !dirty.isEmpty { setNeedsDisplay(dirty) }
     } else {
       setNeedsDisplay()
@@ -613,17 +589,25 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   }
 
   /// The part of the table that differs, so a streamed row redraws only itself and the rule
-  /// above it; nil means redraw everything. An empty rect means nothing changed.
-  private static func changedRect(from old: TableGrid, to new: TableGrid) -> CGRect? {
-    guard old.size.width == new.size.width, old.rows.count <= new.rows.count else { return nil }
+  /// above it; nil means redraw everything. An empty rect means nothing changed. Anything
+  /// drawn across the whole table (direction, colours, scale, header) redraws everything;
+  /// cells compare as drawn, after colours are resolved.
+  private static func changedRect(from oldSnap: Snapshot, to newSnap: Snapshot) -> CGRect? {
+    let old = oldSnap.grid, new = newSnap.grid
+    guard old.size.width == new.size.width, old.rows.count <= new.rows.count, old.rightToLeft == new.rightToLeft,
+      old.headerFrame == new.headerFrame, oldSnap.scale == newSnap.scale,
+      oldSnap.borderColor == newSnap.borderColor, oldSnap.headerBackgroundColor == newSnap.headerBackgroundColor,
+      oldSnap.underlineFallback == newSnap.underlineFallback, oldSnap.drawn.count == old.rows.count
+    else { return nil }
     var dirty = CGRect.null
     for (index, row) in new.rows.enumerated() {
       guard index < old.rows.count else {
         dirty = dirty.union(new.rowFrames[index]); continue
       }
-      let before = old.rows[index]
+      let before = old.rows[index], drawnBefore = oldSnap.drawn[index], drawnNow = newSnap.drawn[index]
       let same = old.rowFrames[index] == new.rowFrames[index] && before.count == row.count
-        && zip(before, row).allSatisfy { $0.text.isEqual(to: $1.text) && $0.textFrame == $1.textFrame }
+        && drawnBefore.count == drawnNow.count && zip(drawnBefore, drawnNow).allSatisfy { $0.isEqual(to: $1) }
+        && zip(before, row).allSatisfy { $0.textFrame == $1.textFrame && $0.frame == $1.frame && $0.isAttachment == $1.isAttachment }
       if !same { dirty = dirty.union(new.rowFrames[index].union(old.rowFrames[index])) }
     }
     if old.rows.count != new.rows.count, let last = old.rowFrames.last {
