@@ -1,0 +1,663 @@
+//
+//  Copyright (c) Microsoft Corporation. All rights reserved.
+//  Licensed under the MIT License. See LICENSE in the project root for license information.
+//
+
+#if canImport(UIKit)
+import SwiftUI
+import UIKit
+
+/// A table's geometry, worked out once from its cell strings: the same column widths, row
+/// heights and text frames the per-cell SwiftUI grid (`TableLayout` with one `Text` per cell)
+/// arrives at, so the table can be drawn by a single view (`TableGridView`).
+struct TableGrid {
+  struct Cell {
+    /// The string as drawn: the cell's runs with the table's text colour where a run has none.
+    let text: NSAttributedString
+    /// Where the text sits (the cell minus its padding), in the grid's coordinates.
+    let textFrame: CGRect
+    /// The whole cell, padding included.
+    let frame: CGRect
+    /// Cells holding attachments (citation chips, LaTeX, images) are not drawn by the grid:
+    /// `TableView` places today's `ParagraphView` over them.
+    let isAttachment: Bool
+    /// "Row r of R, Column c of C", what VoiceOver reads after the text.
+    let position: String
+  }
+
+  let size: CGSize
+  /// Row 0 is the header row.
+  let rows: [[Cell]]
+  let rowFrames: [CGRect]
+  /// Rules between rows and, when the style has them, between columns.
+  let borders: [CGRect]
+  let headerFrame: CGRect
+  /// Right-to-left layout: the first column on the right and text aligned right, as the
+  /// per-cell grid lays out under `layoutDirection == .rightToLeft`.
+  var rightToLeft = false
+
+  static let empty = TableGrid(size: .zero, rows: [], rowFrames: [], borders: [], headerFrame: .zero)
+}
+
+/// Measures cell strings with TextKit, the way the per-cell grid's `Text` views size
+/// themselves, and keeps the measurements of the last two `grid` calls: a re-render (the
+/// viewport width arriving, another streamed row) only measures what is new, and a string
+/// no longer in the table (a streamed cell's earlier, shorter text) is dropped two calls later,
+/// so streaming a long table can't grow the caches past two tables' worth of cells.
+final class TableGridMeasurer {
+  /// The cell's padding on every side (`.padding(12)` in the per-cell grid).
+  static let padding: CGFloat = 12
+  /// The trailing `Spacer()` each cell's `HStack` ends with keeps this much room.
+  static let spacerMinimum: CGFloat = 8
+
+  private struct WrapKey: Hashable {
+    let text: NSAttributedString
+    let width: CGFloat
+  }
+  private var natural = TwoGenerationCache<NSAttributedString, CGSize>()
+  private var wrapped = TwoGenerationCache<WrapKey, CGFloat>()
+  private var scale: CGFloat { UIScreen.main.scale }
+  /// How many measurements the caches hold, for tests.
+  var cachedCount: Int { natural.count + wrapped.count }
+
+  /// SwiftUI `Text` lays out with word wrapping and the standard line break strategy, and
+  /// ignores paragraph styles; the drawn string is given the same.
+  static let paragraphStyle: NSParagraphStyle = {
+    let style = NSMutableParagraphStyle()
+    style.lineBreakMode = .byWordWrapping
+    style.lineBreakStrategy = .standard
+    return style
+  }()
+
+  /// `paragraphStyle` for right-to-left layout, where the cell's leading edge is its right.
+  static let rightToLeftParagraphStyle: NSParagraphStyle = {
+    let style = NSMutableParagraphStyle()
+    style.setParagraphStyle(paragraphStyle)
+    style.alignment = .right
+    return style
+  }()
+
+  private func ceilPixel(_ value: CGFloat) -> CGFloat { (value * scale).rounded(.up) / scale }
+
+  private func measure(_ text: NSAttributedString, width: CGFloat) -> CGSize {
+    guard text.length > 0 else { return .zero }
+    let rect = text.boundingRect(
+      with: CGSize(width: width, height: .greatestFiniteMagnitude),
+      options: [.usesLineFragmentOrigin, .usesFontLeading],
+      context: nil
+    )
+    return CGSize(width: ceilPixel(rect.width), height: ceilPixel(rect.height))
+  }
+
+  private func naturalSize(_ text: NSAttributedString) -> CGSize {
+    natural.value(for: text) { measure(text, width: .greatestFiniteMagnitude) }
+  }
+
+  private func height(_ text: NSAttributedString, width: CGFloat) -> CGFloat {
+    let size = naturalSize(text)
+    if size.width <= width { return size.height }
+    return wrapped.value(for: WrapKey(text: text, width: width)) { measure(text, width: width).height }
+  }
+
+  /// `cells[0]` is the header row. `columnMaxWidths` and `fillWidth` mean what they mean
+  /// for `TableLayout`.
+  func grid(
+    cells: [[NSAttributedString]],
+    attachments: [[Bool]],
+    columnMaxWidths: [CGFloat],
+    fillWidth: CGFloat,
+    showsColumnDividers: Bool,
+    rightToLeft: Bool = false
+  ) -> TableGrid {
+    defer {
+      natural.endGeneration()
+      wrapped.endGeneration()
+    }
+    guard let columnCount = cells.first?.count, columnCount > 0 else { return .empty }
+    let inset = 2 * Self.padding + Self.spacerMinimum
+
+    var columnWidths = Array(repeating: CGFloat(0), count: columnCount)
+    for row in cells {
+      for (col, text) in row.enumerated() {
+        columnWidths[col] = min(max(columnWidths[col], naturalSize(text).width + inset), columnMaxWidths[col])
+      }
+    }
+    columnWidths = TableLayout.filledColumnWidths(columnWidths, fillWidth: fillWidth)
+    let totalWidth = columnWidths.reduce(0, +)
+
+    var rows: [[TableGrid.Cell]] = []
+    var rowFrames: [CGRect] = []
+    var borders: [CGRect] = []
+    var y: CGFloat = 0
+    let rowCount = cells.count
+    for (rowIndex, row) in cells.enumerated() {
+      var rowHeight: CGFloat = 0
+      for (col, text) in row.enumerated() {
+        rowHeight = max(rowHeight, height(text, width: max(0, columnWidths[col] - inset)) + 2 * Self.padding)
+      }
+      var x: CGFloat = 0
+      var drawn: [TableGrid.Cell] = []
+      for (col, text) in row.enumerated() {
+        let frame = CGRect(x: x, y: y, width: columnWidths[col], height: rowHeight)
+        let textWidth = max(0, frame.width - inset)
+        var textFrame = CGRect(x: x + Self.padding, y: y + Self.padding, width: textWidth, height: rowHeight - 2 * Self.padding)
+        if rowIndex == 0 {
+          // The header's text is centred in the row (`alignment: .leading`); body cells sit at the top.
+          let textHeight = height(text, width: textWidth)
+          textFrame.origin.y += ((textFrame.height - textHeight) / 2 * scale).rounded() / scale
+          textFrame.size.height = textHeight
+        }
+        drawn.append(TableGrid.Cell(
+          text: text,
+          textFrame: textFrame,
+          frame: frame,
+          isAttachment: attachments[rowIndex][col],
+          position: String.itemPositionInTable(rowIndex: rowIndex + 1, totalRow: rowCount, columnIndex: col + 1, totalColumn: columnCount)
+        ))
+        // The header has a rule under every cell; a body row under all but the last row.
+        if rowIndex == 0 || rowIndex < rowCount - 1 {
+          borders.append(CGRect(x: frame.minX, y: frame.maxY - 1, width: frame.width, height: 1))
+        }
+        if showsColumnDividers && col < columnCount - 1 {
+          borders.append(CGRect(x: frame.maxX - 1, y: frame.minY, width: 1, height: frame.height))
+        }
+        x += columnWidths[col]
+      }
+      rows.append(drawn)
+      rowFrames.append(CGRect(x: 0, y: y, width: totalWidth, height: rowHeight))
+      y += rowHeight
+    }
+    if rightToLeft {
+      // Mirror the columns: the first column, and each cell's padding before its text, on the right.
+      func mirrored(_ rect: CGRect) -> CGRect { CGRect(x: totalWidth - rect.maxX, y: rect.minY, width: rect.width, height: rect.height) }
+      rows = rows.map { row in
+        row.map { TableGrid.Cell(text: $0.text, textFrame: mirrored($0.textFrame), frame: mirrored($0.frame), isAttachment: $0.isAttachment, position: $0.position) }
+      }
+      borders = borders.map(mirrored)
+    }
+    return TableGrid(
+      size: CGSize(width: totalWidth, height: y),
+      rows: rows,
+      rowFrames: rowFrames,
+      borders: borders,
+      headerFrame: rowFrames.first ?? .zero,
+      rightToLeft: rightToLeft
+    )
+  }
+}
+
+/// A cache that keeps what was used in the current and the previous generation. A value used
+/// again moves into the current one; `endGeneration` drops whatever the previous one still
+/// holds, so the cache never outgrows two generations' keys.
+struct TwoGenerationCache<Key: Hashable, Value> {
+  private(set) var current: [Key: Value] = [:]
+  private(set) var previous: [Key: Value] = [:]
+
+  var count: Int { current.count + previous.count }
+
+  mutating func value(for key: Key, _ make: () -> Value) -> Value {
+    if let value = current[key] { return value }
+    let value = previous.removeValue(forKey: key) ?? make()
+    current[key] = value
+    return value
+  }
+
+  mutating func endGeneration() {
+    previous = current
+    current = [:]
+  }
+}
+
+private let tableLinkKey = NSAttributedString.Key("SwiftStreamingMarkdown.tableLink")
+
+/// Draws a whole table in one view.
+struct TableGridView: UIViewRepresentable {
+  let grid: TableGrid
+  let borderColor: Color
+  let headerBackgroundColor: Color
+  /// While streaming, a new cell's text fades in glyph by glyph, as `fadeInTextTransition`
+  /// does on a cell's `Text`.
+  var fadesInNewCells = false
+  @Environment(\.openURL) private var openURL
+
+  func makeUIView(context: Context) -> TableGridUIView { TableGridUIView() }
+
+  func updateUIView(_ view: TableGridUIView, context: Context) {
+    let open = openURL
+    view.openURL = { open($0) }
+    view.update(grid: grid, borderColor: UIColor(borderColor), headerBackgroundColor: UIColor(headerBackgroundColor), fadesInNewCells: fadesInNewCells)
+  }
+
+  @available(iOS 16.0, *)
+  func sizeThatFits(_ proposal: ProposedViewSize, uiView: TableGridUIView, context: Context) -> CGSize? {
+    grid.size
+  }
+}
+
+/// A tiled layer draws only the part of the table on screen, so a long chat of tables keeps
+/// no bitmap for what is scrolled away; tiles are drawn off the main thread from an immutable
+/// snapshot with its colours resolved for the view's appearance.
+final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
+  private final class TiledLayer: CATiledLayer {
+    override class func fadeDuration() -> CFTimeInterval { 0 }
+  }
+  override class var layerClass: AnyClass { TiledLayer.self }
+
+  private struct Snapshot {
+    var grid: TableGrid = .empty
+    var drawn: [[NSAttributedString]] = []
+    var borderColor: UIColor = .clear
+    var headerBackgroundColor: UIColor = .clear
+    /// When each cell first showed while new cells fade in (media time), else nil.
+    var appeared: [[CFTimeInterval?]] = []
+  }
+
+  /// The fade of `fadeInTextTransition(attributedString:)`: glyph i eases in over 0.2 s,
+  /// starting 0.02 s after glyph i - 1, from the moment the cell appears.
+  static let glyphDelay: CFTimeInterval = 0.02, glyphDuration: CFTimeInterval = 0.2
+  private var appeared: [[CFTimeInterval?]] = []
+  private var fadeLink: CADisplayLink?
+
+  private let lock = NSLock()
+  private var snapshot = Snapshot()
+  private var source: (grid: TableGrid, borderColor: UIColor, headerBackgroundColor: UIColor)?
+  var openURL: ((URL) -> Void)?
+  private lazy var tap: UITapGestureRecognizer = {
+    let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+    tap.delegate = self
+    return tap
+  }()
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    backgroundColor = .clear
+    isOpaque = false
+    let tiled = layer as! CATiledLayer
+    let scale = UIScreen.main.scale
+    tiled.contentsScale = scale
+    tiled.tileSize = CGSize(width: 512 * scale, height: 512 * scale)
+    tiled.levelsOfDetail = 1
+    addGestureRecognizer(tap)
+    isAccessibilityElement = false
+  }
+
+  // SwiftUI can hand the view a size a hair under a whole pixel (292.66666666666663 pt for
+  // 878 px at 3x). The tiled layer then backs it with one pixel row or column fewer and
+  // stretches that bitmap over the view, which moved every row below the first by a pixel.
+  // Snapping the size to whole pixels keeps the bitmap the view's size.
+  override var frame: CGRect { didSet { snapSizeToPixels() } }
+  override var bounds: CGRect { didSet { snapSizeToPixels() } }
+
+  private func snapSizeToPixels() {
+    let scale = contentScaleFactor
+    let size = CGSize(width: (bounds.width * scale).rounded() / scale, height: (bounds.height * scale).rounded() / scale)
+    if size != bounds.size { bounds.size = size }
+  }
+
+  override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+    super.traitCollectionDidChange(previous)
+    if traitCollection.hasDifferentColorAppearance(comparedTo: previous) { rebuild() }
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+  func update(grid: TableGrid, borderColor: UIColor, headerBackgroundColor: UIColor, fadesInNewCells: Bool = false) {
+    let old = lock.withLock { snapshot.grid }
+    source = (grid, borderColor, headerBackgroundColor)
+    var fades = fadesInNewCells
+    if #unavailable(iOS 18) { fades = false }  // the transition fades only from iOS 18
+    let wasFading = !appeared.isEmpty
+    if fades {
+      let now = CACurrentMediaTime()
+      appeared = grid.rows.enumerated().map { r, row in
+        row.indices.map { c in r < appeared.count && c < appeared[r].count ? appeared[r][c] : now }
+      }
+    } else {
+      appeared = []
+    }
+    // When streaming ends, `Text` shows every cell fully at once.
+    rebuild(changedFrom: wasFading && !fades ? nil : old)
+    updateFadeLink()
+  }
+
+  /// Fading cells, by frame; empty once every glyph is fully shown.
+  private func fadingFrames(at now: CFTimeInterval) -> [CGRect] {
+    let grid = lock.withLock { snapshot.grid }
+    var frames: [CGRect] = []
+    for (r, row) in appeared.enumerated() where r < grid.rows.count {
+      for (c, start) in row.enumerated() where c < grid.rows[r].count {
+        guard let start else { continue }
+        let cell = grid.rows[r][c]
+        let total = Double(max(cell.text.length - 1, 0)) * Self.glyphDelay + Self.glyphDuration
+        if now - start < total { frames.append(cell.textFrame) }
+      }
+    }
+    return frames
+  }
+
+  private func updateFadeLink() {
+    let fading = !fadingFrames(at: CACurrentMediaTime()).isEmpty
+    if fading, fadeLink == nil {
+      let link = CADisplayLink(target: self, selector: #selector(fadeStep))
+      link.add(to: .main, forMode: .common)
+      fadeLink = link
+    } else if !fading, let link = fadeLink {
+      link.invalidate(); fadeLink = nil
+    }
+  }
+
+  @objc private func fadeStep() {
+    let frames = fadingFrames(at: CACurrentMediaTime())
+    for frame in frames { setNeedsDisplay(frame.insetBy(dx: -1, dy: -1)) }
+    if frames.isEmpty {
+      // One last pass draws the final glyphs fully.
+      setNeedsDisplay()
+      fadeLink?.invalidate(); fadeLink = nil
+    }
+  }
+
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    if window == nil { fadeLink?.invalidate(); fadeLink = nil } else { updateFadeLink() }
+  }
+
+  private func rebuild(changedFrom old: TableGrid? = nil) {
+    guard let source else { return }
+    let traits = traitCollection
+    let drawn = source.grid.rows.map { $0.map { Self.resolved($0.text, with: traits, rightToLeft: source.grid.rightToLeft) } }
+    let next = Snapshot(
+      grid: source.grid,
+      drawn: drawn,
+      borderColor: source.borderColor.resolvedColor(with: traits),
+      headerBackgroundColor: source.headerBackgroundColor.resolvedColor(with: traits),
+      appeared: appeared
+    )
+    lock.withLock { snapshot = next }
+    accessibilityElements = nil
+    if let old, let dirty = Self.changedRect(from: old, to: source.grid) {
+      if !dirty.isEmpty { setNeedsDisplay(dirty) }
+    } else {
+      setNeedsDisplay()
+    }
+  }
+
+  /// The part of the table that differs, so a streamed row redraws only itself and the rule
+  /// above it; nil means redraw everything. An empty rect means nothing changed.
+  private static func changedRect(from old: TableGrid, to new: TableGrid) -> CGRect? {
+    guard old.size.width == new.size.width, old.rows.count <= new.rows.count else { return nil }
+    var dirty = CGRect.null
+    for (index, row) in new.rows.enumerated() {
+      guard index < old.rows.count else {
+        dirty = dirty.union(new.rowFrames[index]); continue
+      }
+      let before = old.rows[index]
+      let same = old.rowFrames[index] == new.rowFrames[index] && before.count == row.count
+        && zip(before, row).allSatisfy { $0.text.isEqual(to: $1.text) && $0.textFrame == $1.textFrame }
+      if !same { dirty = dirty.union(new.rowFrames[index].union(old.rowFrames[index])) }
+    }
+    if old.rows.count != new.rows.count, let last = old.rowFrames.last {
+      dirty = dirty.union(last)  // the old last row gains its bottom rule
+    }
+    return dirty.isNull ? .zero : dirty.insetBy(dx: 0, dy: -1)
+  }
+
+  /// Dynamic colours are fixed for the appearance here, since tiles draw off the main thread.
+  private static func resolved(_ text: NSAttributedString, with traits: UITraitCollection, rightToLeft: Bool) -> NSAttributedString {
+    let result = NSMutableAttributedString(attributedString: text)
+    let range = NSRange(location: 0, length: result.length)
+    for key in [NSAttributedString.Key.foregroundColor, .underlineColor, .strikethroughColor, .backgroundColor] {
+      result.enumerateAttribute(key, in: range) { value, sub, _ in
+        if let color = value as? UIColor { result.addAttribute(key, value: color.resolvedColor(with: traits), range: sub) }
+      }
+    }
+    // TextKit paints `.link` runs in the system link colour; `Text` keeps the run's own
+    // colour. The URL moves to a key TextKit doesn't style, where the tap handler reads it.
+    result.enumerateAttribute(.link, in: range) { value, sub, _ in
+      if let value { result.addAttribute(tableLinkKey, value: value, range: sub) }
+    }
+    result.removeAttribute(.link, range: range)
+    result.removeAttribute(.paragraphStyle, range: range)
+    result.addAttribute(.paragraphStyle, value: rightToLeft ? TableGridMeasurer.rightToLeftParagraphStyle : TableGridMeasurer.paragraphStyle, range: range)
+    return result
+  }
+
+  override func draw(_ rect: CGRect) {
+    let snap = lock.withLock { snapshot }
+    let grid = snap.grid
+    guard let context = UIGraphicsGetCurrentContext() else { return }
+    if snap.headerBackgroundColor.cgColor.alpha > 0, rect.intersects(grid.headerFrame) {
+      context.setFillColor(snap.headerBackgroundColor.cgColor)
+      context.fill(grid.headerFrame)
+    }
+    for (index, frame) in grid.rowFrames.enumerated() where frame.intersects(rect) {
+      for (col, cell) in grid.rows[index].enumerated() where !cell.isAttachment && cell.textFrame.intersects(rect) {
+        var text = snap.drawn[index][col]
+        if index < snap.appeared.count, col < snap.appeared[index].count, let start = snap.appeared[index][col] {
+          text = Self.faded(text, elapsed: CACurrentMediaTime() - start)
+        }
+        Self.draw(text, in: cell.textFrame, scale: contentScaleFactor)
+      }
+    }
+    context.setFillColor(snap.borderColor.cgColor)
+    for border in grid.borders where border.intersects(rect) {
+      context.fill(border)
+    }
+  }
+
+  /// `text` with each glyph's colours at the fade's opacity `elapsed` seconds after it appeared
+  /// (SwiftUI's ease-out curve), or `text` itself once fully shown.
+  static func faded(_ text: NSAttributedString, elapsed: CFTimeInterval) -> NSAttributedString {
+    let total = Double(max(text.length - 1, 0)) * glyphDelay + glyphDuration
+    guard elapsed < total else { return text }
+    let result = NSMutableAttributedString(attributedString: text)
+    let string = text.string as NSString
+    var index = 0, location = 0
+    while location < string.length {
+      let range = string.rangeOfComposedCharacterSequence(at: location)
+      let x = min(max(0, elapsed - Double(index) * glyphDelay) / glyphDuration, 1)
+      let opacity = easeOut(x)
+      if opacity < 1 {
+        for key in [NSAttributedString.Key.foregroundColor, .underlineColor, .backgroundColor] {
+          if let color = text.attribute(key, at: range.location, effectiveRange: nil) as? UIColor {
+            result.addAttribute(key, value: color.withAlphaComponent(color.cgColor.alpha * opacity), range: range)
+          }
+        }
+      }
+      index += 1; location = NSMaxRange(range)
+    }
+    return result
+  }
+
+  /// `UnitCurve.easeOut`: the cubic Bézier (0, 0) (0.58, 1) (1, 1), y for x.
+  static func easeOut(_ x: Double) -> Double {
+    guard x > 0 else { return 0 }
+    guard x < 1 else { return 1 }
+    let (x1, y1, x2, y2) = (0.0, 0.0, 0.58, 1.0)
+    func bez(_ t: Double, _ a: Double, _ b: Double) -> Double { 3 * (1 - t) * (1 - t) * t * a + 3 * (1 - t) * t * t * b + t * t * t }
+    var lo = 0.0, hi = 1.0, t = x
+    for _ in 0..<30 {
+      t = (lo + hi) / 2
+      if bez(t, x1, x2) < x { lo = t } else { hi = t }
+    }
+    return bez(t, y1, y2)
+  }
+
+  /// Draws `text` where `Text` puts it: `Text` sets its first baseline on a whole pixel,
+  /// `draw(with:)` leaves it fractional, so the text is moved by the difference. Underlines are
+  /// drawn here from the font's own underline metrics, as `Text` draws them; TextKit's sit lower.
+  static func draw(_ text: NSAttributedString, in frame: CGRect, scale: CGFloat) {
+    guard text.length > 0 else { return }
+    let all = NSRange(location: 0, length: text.length)
+    var ascender: CGFloat = 0
+    var underlined: [NSRange] = []
+    text.enumerateAttributes(in: all) { attributes, range, _ in
+      if let font = attributes[.font] as? UIFont { ascender = max(ascender, font.ascender) }
+      if let style = attributes[.underlineStyle] as? Int, style != 0 { underlined.append(range) }
+    }
+    let baseline = frame.minY + ascender
+    let origin = CGPoint(x: frame.minX, y: frame.minY + (baseline * scale).rounded() / scale - baseline)
+    guard !underlined.isEmpty else {
+      text.draw(with: CGRect(origin: origin, size: frame.size), options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+      return
+    }
+    let plain = NSMutableAttributedString(attributedString: text)
+    plain.removeAttribute(.underlineStyle, range: all)
+    let storage = NSTextStorage(attributedString: plain)
+    let manager = NSLayoutManager()
+    manager.usesFontLeading = true
+    let container = NSTextContainer(size: CGSize(width: frame.width, height: .greatestFiniteMagnitude))
+    container.lineFragmentPadding = 0
+    manager.addTextContainer(container)
+    storage.addLayoutManager(manager)
+    let glyphs = manager.glyphRange(for: container)
+    manager.drawBackground(forGlyphRange: glyphs, at: origin)
+    manager.drawGlyphs(forGlyphRange: glyphs, at: origin)
+    guard let context = UIGraphicsGetCurrentContext() else { return }
+    for range in underlined {
+      let attributes = text.attributes(at: range.location, effectiveRange: nil)
+      let color = (attributes[.underlineColor] ?? attributes[.foregroundColor]) as? UIColor ?? .label
+      let glyphRange = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+      manager.enumerateLineFragments(forGlyphRange: glyphRange) { line, _, _, lineGlyphs, _ in
+        let part = NSIntersectionRange(lineGlyphs, glyphRange)
+        // `Text` takes the underline's metrics from the font the text starts in (a 14pt link in
+        // 13pt cell text is underlined at the 13pt font's position and weight).
+        guard part.length > 0, let font = text.attribute(.font, at: 0, effectiveRange: nil) as? UIFont else { return }
+        let position = CTFontGetUnderlinePosition(font as CTFont), thickness = CTFontGetUnderlineThickness(font as CTFont)
+        let start = manager.location(forGlyphAt: part.location)
+        let endX: CGFloat = {
+          let next = NSMaxRange(part)
+          if next < NSMaxRange(lineGlyphs) { return manager.location(forGlyphAt: next).x }
+          return manager.boundingRect(forGlyphRange: part, in: container).maxX - line.minX
+        }()
+        // `Text` draws the line in whole points: as thick as the font's line rounded up, its
+        // bottom edge the font's underline centre below the baseline, rounded.
+        let height = thickness.rounded(.up)
+        let bottom = origin.y + line.minY + start.y + (-position + thickness / 2).rounded()
+        context.setFillColor(color.cgColor)
+        if part.length > 1, manager.location(forGlyphAt: NSMaxRange(part) - 1).x < start.x {
+          // Right-to-left text runs from right to left: underline where the glyphs are shown.
+          manager.enumerateEnclosingRects(forGlyphRange: part, withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0), in: container) { box, _ in
+            context.fill(CGRect(x: origin.x + box.minX, y: bottom - height, width: box.width, height: height))
+          }
+        } else {
+          context.fill(CGRect(x: origin.x + line.minX + start.x, y: bottom - height, width: endX - start.x, height: height))
+        }
+      }
+    }
+  }
+
+  // MARK: Links
+
+  private func link(at point: CGPoint) -> URL? {
+    let snap = lock.withLock { snapshot }
+    for (index, frame) in snap.grid.rowFrames.enumerated() where frame.contains(point) {
+      for (col, cell) in snap.grid.rows[index].enumerated() where !cell.isAttachment && cell.frame.contains(point) {
+        let text = snap.drawn[index][col]
+        guard text.length > 0, cell.textFrame.contains(point) else { return nil }
+        let storage = NSTextStorage(attributedString: text)
+        let manager = NSLayoutManager()
+        let container = NSTextContainer(size: CGSize(width: cell.textFrame.width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        manager.usesFontLeading = true
+        manager.addTextContainer(container)
+        storage.addLayoutManager(manager)
+        let local = CGPoint(x: point.x - cell.textFrame.minX, y: point.y - cell.textFrame.minY)
+        var fraction: CGFloat = 0
+        let glyph = manager.glyphIndex(for: local, in: container, fractionOfDistanceThroughGlyph: &fraction)
+        guard manager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).contains(local) else { return nil }
+        let index = manager.characterIndexForGlyph(at: glyph)
+        switch text.attribute(tableLinkKey, at: index, effectiveRange: nil) {
+        case let url as URL: return url
+        case let string as String: return URL(string: string)
+        default: return nil
+        }
+      }
+    }
+    return nil
+  }
+
+  override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    guard gestureRecognizer === tap else { return super.gestureRecognizerShouldBegin(gestureRecognizer) }
+    return link(at: gestureRecognizer.location(in: self)) != nil
+  }
+
+  @objc private func tapped(_ recognizer: UITapGestureRecognizer) {
+    if let url = link(at: recognizer.location(in: self)) { openURL?(url) }
+  }
+
+  // MARK: Accessibility
+
+  /// One element per cell, header row first then row by row, each reading its text then
+  /// its position, as the per-cell `Text` views did.
+  /// One element per cell, framed to its text as `Text`'s is, in header-then-rows order; each
+  /// link in a cell is a child element, as `Text` exposes its links.
+  override var accessibilityElements: [Any]? {
+    get {
+      if let cached = super.accessibilityElements { return cached }
+      let snap = lock.withLock { snapshot }
+      let scale = contentScaleFactor
+      func ceiled(_ v: CGFloat) -> CGFloat { (v * scale).rounded(.up) / scale }
+      var elements: [Any] = []
+      for (index, row) in snap.grid.rows.enumerated() {
+        for (col, cell) in row.enumerated() where !cell.isAttachment {
+          let text = snap.drawn[index][col]
+          guard text.length > 0 else { continue }
+          let element = UIAccessibilityElement(accessibilityContainer: self)
+          element.accessibilityLabel = text.string
+          element.accessibilityValue = cell.position
+          element.accessibilityTraits = .staticText
+          let used = text.boundingRect(with: CGSize(width: cell.textFrame.width, height: .greatestFiniteMagnitude),
+                                       options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+          let width = min(ceiled(used.width), cell.textFrame.width)
+          // Right-aligned text hugs the frame's right edge.
+          let offset = snap.grid.rightToLeft ? cell.textFrame.width - width : 0
+          element.accessibilityFrameInContainerSpace = CGRect(
+            x: cell.textFrame.minX + offset, y: cell.textFrame.minY,
+            width: width, height: ceiled(used.height))
+          let links = linkElements(in: text, frame: cell.textFrame, offset: offset, container: element)
+          if !links.isEmpty { element.accessibilityElements = links }
+          elements.append(element)
+        }
+      }
+      super.accessibilityElements = elements
+      return elements
+    }
+    set { super.accessibilityElements = newValue }
+  }
+
+  private final class LinkElement: UIAccessibilityElement {
+    var url: URL?
+    weak var view: TableGridUIView?
+    override func accessibilityActivate() -> Bool {
+      guard let url, let open = view?.openURL else { return false }
+      open(url); return true
+    }
+  }
+
+  private func linkElements(in text: NSAttributedString, frame: CGRect, offset: CGFloat, container: Any) -> [Any] {
+    var ranges: [(NSRange, URL)] = []
+    text.enumerateAttribute(tableLinkKey, in: NSRange(location: 0, length: text.length)) { value, range, _ in
+      if let url = (value as? URL) ?? (value as? String).flatMap(URL.init(string:)) { ranges.append((range, url)) }
+    }
+    guard !ranges.isEmpty else { return [] }
+    let storage = NSTextStorage(attributedString: text)
+    let manager = NSLayoutManager()
+    manager.usesFontLeading = true
+    let textContainer = NSTextContainer(size: CGSize(width: frame.width, height: .greatestFiniteMagnitude))
+    textContainer.lineFragmentPadding = 0
+    manager.addTextContainer(textContainer)
+    storage.addLayoutManager(manager)
+    return ranges.map { range, url in
+      let element = LinkElement(accessibilityContainer: container)
+      element.url = url; element.view = self
+      element.accessibilityLabel = text.attributedSubstring(from: range).string
+      element.accessibilityIdentifier = url.absoluteString
+      element.accessibilityTraits = .link
+      let glyphs = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+      let rect = manager.boundingRect(forGlyphRange: glyphs, in: textContainer)
+      element.accessibilityFrameInContainerSpace = rect.offsetBy(dx: -offset, dy: 0)  // its container is the cell's element
+      return element
+    }
+  }
+}
+#endif
