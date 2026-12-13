@@ -72,7 +72,6 @@ final class ProseFlowParityTests: XCTestCase {
                                         contentSpacing: 10, itemSpacing: 20))))),
     ]
     var report: [String] = []
-    }
     for (configName, config) in configs {
       for (name, text) in Self.samples {
         let document = await MarkdownParserImpl().parse(text: text, config: config)
