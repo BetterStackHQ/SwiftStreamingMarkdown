@@ -4,7 +4,6 @@
 //
 
 #if canImport(UIKit)
-import os
 import SwiftUI
 import UIKit
 
@@ -234,7 +233,6 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
 
   /// Tests only: replaces the strip drawing, to make a strip that produces no image.
   nonisolated(unsafe) static var renderStripForTests: (@Sendable (CGRect) -> CGImage?)?
-  private static let log = Logger(subsystem: "SwiftStreamingMarkdown", category: "TableGridView")
 
   /// Strip size in points; strips within `stripMargin` of the screen keep their images. Strips
   /// sit where the tiled layer's 512-point tiles sat: text drawn into a bitmap that starts
@@ -540,8 +538,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   }
 
   private func noteFailure(of strip: TableStrip, version: Int, frame: CGRect) {
-    guard strip.noteFailure(version: version, frame: frame) else { return }
-    Self.log.error("Table strip at \(frame.debugDescription, privacy: .public) drew no image in \(TableStrip.maxDrawTries) tries; blank until the table changes")
+    strip.noteFailure(version: version, frame: frame, tableSize: tableRect.size)
   }
 
   /// A window without a scene, such as a snapshot test's, is never drawn by the render server.

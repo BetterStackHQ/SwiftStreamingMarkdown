@@ -4,6 +4,7 @@
 //
 
 #if canImport(UIKit)
+import os
 import UIKit
 
 /// One of `TableGridView`'s strips: a plain layer showing part of the table, and what it shows.
@@ -25,12 +26,17 @@ final class TableStrip {
     failed.map { $0.version == version && $0.frame == frame } == true && failedTries >= Self.maxDrawTries
   }
 
-  /// Counts a drawing that produced no image; true when that makes the strip give up.
-  func noteFailure(version: Int, frame: CGRect) -> Bool {
+  /// Counts a drawing that produced no image. When that makes the strip give up, logs it and
+  /// tells `MarkdownDiagnostics.tableStripGaveUp`, once per give-up.
+  func noteFailure(version: Int, frame: CGRect, tableSize: CGSize) {
     let same = failed.map { $0.version == version && $0.frame == frame } == true
     failed = (version, frame)
     failedTries = same ? failedTries + 1 : 1
-    return failedTries == Self.maxDrawTries
+    guard failedTries == Self.maxDrawTries else { return }
+    Self.log.error("Table strip at \(frame.debugDescription, privacy: .public) drew no image in \(Self.maxDrawTries) tries; blank until the table changes")
+    MarkdownDiagnostics.tableStripGaveUp?(.init(stripSize: frame.size, tableSize: tableSize, tries: Self.maxDrawTries))
   }
+
+  private static let log = Logger(subsystem: "SwiftStreamingMarkdown", category: "TableGridView")
 }
 #endif
