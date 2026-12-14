@@ -4,6 +4,7 @@
 //
 
 #if canImport(UIKit)
+import os
 import SwiftUI
 import UIKit
 
@@ -71,7 +72,6 @@ final class TableGridMeasurer {
   /// for `TableLayout`.
   func grid(
     cells: [[NSAttributedString]],
-    attachments: [[Bool]],
     columnMaxWidths: [CGFloat],
     fillWidth: CGFloat,
     showsColumnDividers: Bool,
@@ -119,7 +119,6 @@ final class TableGridMeasurer {
           text: text,
           textFrame: textFrame,
           frame: frame,
-          isAttachment: attachments[rowIndex][col],
           position: String.itemPositionInTable(rowIndex: rowIndex + 1, totalRow: rowCount, columnIndex: col + 1, totalColumn: columnCount)
         ))
         // The header has a rule under every cell; a body row under all but the last row.
@@ -139,7 +138,7 @@ final class TableGridMeasurer {
       // Mirror the columns: the first column, and each cell's padding before its text, on the right.
       func mirrored(_ rect: CGRect) -> CGRect { CGRect(x: totalWidth - rect.maxX, y: rect.minY, width: rect.width, height: rect.height) }
       rows = rows.map { row in
-        row.map { TableGrid.Cell(text: $0.text, textFrame: mirrored($0.textFrame), frame: mirrored($0.frame), isAttachment: $0.isAttachment, position: $0.position) }
+        row.map { TableGrid.Cell(text: $0.text, textFrame: mirrored($0.textFrame), frame: mirrored($0.frame), position: $0.position) }
       }
       borders = borders.map(mirrored)
     }
@@ -233,13 +232,9 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     }
   }
 
-  /// A strip on screen: its layer and what its image shows.
-  private final class Strip {
-    let layer = CALayer()
-    var drawnVersion = -1
-    var drawnFrame = CGRect.null
-    var isDrawing = false
-  }
+  /// Tests only: replaces the strip drawing, to make a strip that produces no image.
+  nonisolated(unsafe) static var renderStripForTests: (@Sendable (CGRect) -> CGImage?)?
+  private static let log = Logger(subsystem: "SwiftStreamingMarkdown", category: "TableGridView")
 
   /// Strip size in points; strips within `stripMargin` of the screen keep their images. Strips
   /// sit where the tiled layer's 512-point tiles sat: text drawn into a bitmap that starts
@@ -247,7 +242,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   static let stripSize = CGSize(width: 512, height: 512), stripMargin: CGFloat = 256
   private static let drawingQueue = OperationQueue.tableStrips
   private let shared = Shared()
-  private var strips: [StripKey: Strip] = [:]
+  private var strips: [StripKey: TableStrip] = [:]
   private var watchers: [StripScrollWatcher] = []
   /// This view's frame in each watched scroll view's coordinates, worked out when first needed.
   var framesInScrollViews: [ObjectIdentifier: CGRect] = [:]
@@ -459,7 +454,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     }
     for key in wanted {
       let strip = strips[key] ?? {
-        let strip = Strip()
+        let strip = TableStrip()
         strip.layer.contentsScale = contentScaleFactor
         strip.layer.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
         layer.addSublayer(strip.layer)
@@ -467,10 +462,17 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
         return strip
       }()
       guard strip.drawnVersion != shared.version(of: key) || strip.drawnFrame != stripFrame(key) else { continue }
+      guard !strip.gaveUp(version: shared.version(of: key), frame: stripFrame(key)) else { continue }
       // A strip on screen with nothing drawn yet (after a jump, or as the chat opens) is drawn
       // at once, else it shows blank; strips with an older image or in the margin wait.
       if strip.drawnVersion < 0, stripFrame(key).intersects(onScreen) {
-        show(Self.renderStrip(shared.snapshot, frame: stripFrame(key)), version: shared.version(of: key), frame: stripFrame(key), on: strip)
+        let version = shared.version(of: key), frame = stripFrame(key)
+        if let image = Self.renderStrip(shared.snapshot, frame: frame) {
+          show(image, version: version, frame: frame, on: strip)
+        } else {
+          noteFailure(of: strip, version: version, frame: frame)
+          draw(key, strip)
+        }
       } else { draw(key, strip) }
     }
   }
@@ -483,7 +485,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
 
   /// Draws a strip on the drawing queue from the shared snapshot; the image is shown only if
   /// the strip still covers the same frame and nothing newer is showing.
-  private func draw(_ key: StripKey, _ strip: Strip) {
+  private func draw(_ key: StripKey, _ strip: TableStrip) {
     guard !strip.isDrawing else { return }
     strip.isDrawing = true
     let frame = stripFrame(key), shared = shared
@@ -499,6 +501,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
 
   /// One strip's pixels, from values captured on the main thread only.
   private nonisolated static func renderStrip(_ snap: Snapshot, frame: CGRect) -> CGImage? {
+    if let renderStripForTests { return renderStripForTests(frame) }
     let format = UIGraphicsImageRendererFormat()
     format.scale = snap.scale
     format.opaque = false
@@ -508,7 +511,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     }.cgImage
   }
 
-  private func show(_ image: CGImage?, version: Int, frame: CGRect, on strip: Strip) {
+  private func show(_ image: CGImage?, version: Int, frame: CGRect, on strip: TableStrip) {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     strip.layer.frame = frame
@@ -527,8 +530,18 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     let current = frame == stripFrame(key)
     if let version, let image, version > strip.drawnVersion || (current && frame != strip.drawnFrame) {
       show(image, version: version, frame: frame, on: strip)
+    } else if let version, image == nil {
+      noteFailure(of: strip, version: version, frame: frame)
     }
-    if strip.drawnVersion != shared.version(of: key) || strip.drawnFrame != stripFrame(key) { draw(key, strip) }
+    let version = shared.version(of: key)
+    if strip.drawnVersion != version || strip.drawnFrame != stripFrame(key), !strip.gaveUp(version: version, frame: stripFrame(key)) {
+      draw(key, strip)
+    }
+  }
+
+  private func noteFailure(of strip: TableStrip, version: Int, frame: CGRect) {
+    guard strip.noteFailure(version: version, frame: frame) else { return }
+    Self.log.error("Table strip at \(frame.debugDescription, privacy: .public) drew no image in \(TableStrip.maxDrawTries) tries; blank until the table changes")
   }
 
   /// A window without a scene, such as a snapshot test's, is never drawn by the render server.
@@ -604,7 +617,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
       let before = old.rows[index], drawnBefore = oldSnap.drawn[index], drawnNow = newSnap.drawn[index]
       let same = old.rowFrames[index] == new.rowFrames[index] && before.count == row.count
         && drawnBefore.count == drawnNow.count && zip(drawnBefore, drawnNow).allSatisfy { $0.isEqual(to: $1) }
-        && zip(before, row).allSatisfy { $0.textFrame == $1.textFrame && $0.frame == $1.frame && $0.isAttachment == $1.isAttachment }
+        && zip(before, row).allSatisfy { $0.textFrame == $1.textFrame && $0.frame == $1.frame }
       if !same { dirty = dirty.union(new.rowFrames[index].union(old.rowFrames[index])) }
     }
     // Rules and dividers that appeared or went away (column dividers switched on or off).
@@ -653,7 +666,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
       context.fill(grid.headerFrame)
     }
     for (index, frame) in grid.rowFrames.enumerated() where frame.intersects(rect) {
-      for (col, cell) in grid.rows[index].enumerated() where !cell.isAttachment && cell.textFrame.intersects(rect) {
+      for (col, cell) in grid.rows[index].enumerated() where cell.textFrame.intersects(rect) {
         var text = snap.drawn[index][col]
         if index < snap.appeared.count, col < snap.appeared[index].count, let start = snap.appeared[index][col] {
           text = Self.faded(text, elapsed: CACurrentMediaTime() - start)
@@ -774,7 +787,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   private func link(at point: CGPoint) -> URL? {
     let snap = shared.snapshot
     for (index, frame) in snap.grid.rowFrames.enumerated() where frame.contains(point) {
-      for (col, cell) in snap.grid.rows[index].enumerated() where !cell.isAttachment && cell.frame.contains(point) {
+      for (col, cell) in snap.grid.rows[index].enumerated() where cell.frame.contains(point) {
         let text = snap.drawn[index][col]
         guard text.length > 0, cell.textFrame.contains(point) else { return nil }
         let storage = NSTextStorage(attributedString: text)
@@ -810,8 +823,6 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
 
   // MARK: Accessibility
 
-  /// One element per cell, header row first then row by row, each reading its text then
-  /// its position, as the per-cell `Text` views did.
   /// One element per cell, framed to its text as `Text`'s is, in header-then-rows order; each
   /// link in a cell is a child element, as `Text` exposes its links.
   override var accessibilityElements: [Any]? {
@@ -822,7 +833,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
       func ceiled(_ v: CGFloat) -> CGFloat { (v * scale).rounded(.up) / scale }
       var elements: [Any] = []
       for (index, row) in snap.grid.rows.enumerated() {
-        for (col, cell) in row.enumerated() where !cell.isAttachment {
+        for (col, cell) in row.enumerated() {
           let text = snap.drawn[index][col]
           guard text.length > 0 else { continue }
           let element = UIAccessibilityElement(accessibilityContainer: self)

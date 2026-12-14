@@ -114,10 +114,8 @@ struct TableView: View {
         return Self.colored(source, MDColor(style.regularTextColor))
       }
     }
-    let attachments = cellSources.map { row in row.map { _ in false } }
     let grid = measurer.grid(
       cells: cells,
-      attachments: attachments,
       columnMaxWidths: actualColumnMaxWidths(),
       // Stretch to the viewport only once its width is known (`scrollWidth` starts at 0).
       fillWidth: style.stretchesToAvailableWidth ? scrollWidth : 0,

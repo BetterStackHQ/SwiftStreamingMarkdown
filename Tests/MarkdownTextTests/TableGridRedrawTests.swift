@@ -20,7 +20,7 @@ final class TableGridRedrawTests: XCTestCase {
 
   private func grid(_ rows: [[NSAttributedString]], measurer: TableGridMeasurer = TableGridMeasurer(), dividers: Bool = true) -> TableGrid {
     measurer.grid(
-      cells: rows, attachments: rows.map { $0.map { _ in false } }, columnMaxWidths: rows[0].map { _ in 200 },
+      cells: rows, columnMaxWidths: rows[0].map { _ in 200 },
       fillWidth: 342, showsColumnDividers: dividers
     )
   }

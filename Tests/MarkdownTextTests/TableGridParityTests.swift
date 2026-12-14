@@ -79,7 +79,7 @@ final class TableGridParityTests: XCTestCase {
         _ = renderer.uiImage
         for width in widths {
           let measurer = TableGridMeasurer()
-          let grid = measurer.grid(cells: [[text]], attachments: [[false]], columnMaxWidths: [width], fillWidth: 0, showsColumnDividers: false)
+          let grid = measurer.grid(cells: [[text]], columnMaxWidths: [width], fillWidth: 0, showsColumnDividers: false)
           let oldWidth = min(box.ideal.width, width)
           let oldHeight = try XCTUnwrap(box.heights[min(oldWidth, width)] ?? box.heights[width])
           // The column is min(ideal, cap); heights are measured at that column width.
@@ -109,7 +109,7 @@ final class TableGridMeasurerCacheTests: XCTestCase {
     for end in finding.indices {
       let partial = NSAttributedString(string: String(finding[...end]), attributes: [.font: font])
       let row = [NSAttributedString(string: "Pool size", attributes: [.font: font]), partial]
-      _ = measurer.grid(cells: [header, row], attachments: [[false, false], [false, false]], columnMaxWidths: [200, 200], fillWidth: 342, showsColumnDividers: false)
+      _ = measurer.grid(cells: [header, row], columnMaxWidths: [200, 200], fillWidth: 342, showsColumnDividers: false)
       largest = max(largest, measurer.cachedCount)
     }
     // Four cells, each with a natural size and at most one wrapped height, over two generations.

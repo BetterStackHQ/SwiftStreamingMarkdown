@@ -17,9 +17,6 @@ struct TableGrid {
     let textFrame: CGRect
     /// The whole cell, padding included.
     let frame: CGRect
-    /// Cells holding attachments (citation chips, LaTeX, images) are not drawn by the grid:
-    /// `TableView` places today's `ParagraphView` over them.
-    let isAttachment: Bool
     /// "Row r of R, Column c of C", what VoiceOver reads after the text.
     let position: String
   }
