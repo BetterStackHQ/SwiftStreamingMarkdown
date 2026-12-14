@@ -31,6 +31,12 @@ struct TableView: View {
   @State private var isCopyScaled: Bool = false
 
   private let rawMarkdown: String
+  #if canImport(UIKit)
+  /// The cell strings as parsed, header row first, for the one-view grid.
+  private let cellSources: [[NSAttributedString]]
+  @State private var measurer = TableGridMeasurer()
+  @Environment(\.layoutDirection) private var layoutDirection
+  #endif
 
   init(headings: [NSMutableAttributedString], rows: [[NSMutableAttributedString]], columnMaxWidths: [Int: CGFloat] = [:], rawMarkdown: String = "") {
     self.headings = headings.map { AttributedString($0) }
@@ -46,6 +52,9 @@ struct TableView: View {
 
     self.columnMaxWidths = columnMaxWidths
     self.rawMarkdown = rawMarkdown
+    #if canImport(UIKit)
+    self.cellSources = [headings] + rows
+    #endif
   }
 
   private var numOfRows: Int {
@@ -80,8 +89,66 @@ struct TableView: View {
     return AttributedString(mutable)
   }
 
+  #if canImport(UIKit)
+  /// The whole table drawn by one view, measured once (`TableGrid`), instead of one view per
+  /// cell. A table with an attachment in a cell (LaTeX, a mention chip) keeps the per-cell
+  /// grid, which sizes those cells by their `ParagraphView`.
   @ViewBuilder
   var gridView: some View {
+    if cellSources.joined().contains(where: { $0.containsAttachments(in: NSRange(location: 0, length: $0.length)) }) {
+      perCellGridView
+    } else {
+      oneViewGrid
+    }
+  }
+
+  @ViewBuilder
+  private var oneViewGrid: some View {
+    let style = config.tableStyle
+    let cells = cellSources.enumerated().map { rowIndex, row in
+      row.map { source -> NSAttributedString in
+        if rowIndex == 0 {
+          let heading = style.boldsHeader ? Self.emboldened(source, with: style.textFonts) : source
+          return Self.colored(heading, MDColor(style.headerTextColor))
+        }
+        return Self.colored(source, MDColor(style.regularTextColor))
+      }
+    }
+    let grid = measurer.grid(
+      cells: cells,
+      columnMaxWidths: actualColumnMaxWidths(),
+      // Stretch to the viewport only once its width is known (`scrollWidth` starts at 0).
+      fillWidth: style.stretchesToAvailableWidth ? scrollWidth : 0,
+      showsColumnDividers: style.showsColumnDividers,
+      rightToLeft: layoutDirection == .rightToLeft
+    )
+    TableGridView(grid: grid, borderColor: style.borderColor, headerBackgroundColor: style.headerBackgroundColor, fadesInNewCells: config.shouldAnimateText)
+      .frame(width: grid.size.width, height: grid.size.height)
+  }
+
+  /// `text` with `color` on every run that has no colour of its own (the per-cell `Text`'s
+  /// `foregroundStyle`).
+  static func colored(_ text: NSAttributedString, _ color: MDColor) -> NSAttributedString {
+    let result = NSMutableAttributedString(attributedString: text)
+    result.enumerateAttribute(.foregroundColor, in: NSRange(location: 0, length: result.length)) { value, range, _ in
+      if value == nil { result.addAttribute(.foregroundColor, value: color, range: range) }
+    }
+    return result
+  }
+
+  /// `emboldened` for the drawn string.
+  static func emboldened(_ heading: NSAttributedString, with fonts: TextFonts) -> NSAttributedString {
+    guard let bold = fonts.bold else { return heading }
+    let mutable = NSMutableAttributedString(attributedString: heading)
+    mutable.addAttribute(.font, value: bold, range: NSRange(location: 0, length: mutable.length))
+    return mutable
+  }
+  #else
+  var gridView: some View { perCellGridView }
+  #endif
+
+  @ViewBuilder
+  private var perCellGridView: some View {
     VStack(alignment: .leading, spacing: 0) {
       TableLayout(
         columnCount: headings.count,

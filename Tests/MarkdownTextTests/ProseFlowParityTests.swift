@@ -56,7 +56,7 @@ final class ProseFlowParityTests: XCTestCase {
     ### Owner
 
     On-call payments.
-    """),
+    """)
   ]
 
   static let width: CGFloat = 390
@@ -69,10 +69,9 @@ final class ProseFlowParityTests: XCTestCase {
         textFonts: MarkdownRenderConfig.defaultOrderedListStyle.textFonts, textColor: .primary,
         orderedListMarker: .badge(.init(size: 26, cornerRadius: 8, font: .systemFont(ofSize: 12, weight: .medium),
                                         textColor: .primary, fillColor: .gray.opacity(0.2), borderColor: .gray,
-                                        contentSpacing: 10, itemSpacing: 20))))),
+                                        contentSpacing: 10, itemSpacing: 20)))))
     ]
     var report: [String] = []
-    }
     for (configName, config) in configs {
       for (name, text) in Self.samples {
         let document = await MarkdownParserImpl().parse(text: text, config: config)
@@ -110,7 +109,11 @@ final class ProseFlowParityTests: XCTestCase {
       done.fulfill()
     }
     wait(for: [done], timeout: 30)
-    return result!
+    guard let result else {
+      XCTFail("no snapshot")
+      return UIImage()
+    }
+    return result
   }
 
   /// The last row (in points) that isn't plain white.
@@ -118,8 +121,9 @@ final class ProseFlowParityTests: XCTestCase {
     guard let cg = image.cgImage else { return "-" }
     let w = cg.width, h = cg.height
     var data = [UInt8](repeating: 0, count: w * h * 4)
-    let ctx = CGContext(data: &data, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-                        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    guard let ctx = CGContext(data: &data, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { return "-" }
     ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
     for row in stride(from: h - 1, through: 0, by: -1) {
       for col in 0..<w where data[(row * w + col) * 4] < 200 {
@@ -136,8 +140,9 @@ final class ProseFlowParityTests: XCTestCase {
     let w = min(ca.width, cb.width), h = min(ca.height, cb.height)
     func pixels(_ image: CGImage) -> [UInt8] {
       var data = [UInt8](repeating: 0, count: w * h * 4)
-      let ctx = CGContext(data: &data, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-                          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+      guard let ctx = CGContext(data: &data, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+      else { return data }
       ctx.draw(image, in: CGRect(x: 0, y: h - image.height, width: image.width, height: image.height))
       return data
     }
@@ -145,7 +150,7 @@ final class ProseFlowParityTests: XCTestCase {
     var differing = 0
     var firstRow: Int?
     for i in stride(from: 0, to: pa.count, by: 4) {
-      let d = (0..<3).map { abs(Int(pa[i + $0]) - Int(pb[i + $0])) }.max()!
+      let d = (0..<3).map { abs(Int(pa[i + $0]) - Int(pb[i + $0])) }.max() ?? 0
       if d > 24 {
         differing += 1
         if firstRow == nil { firstRow = (i / 4) / w }
