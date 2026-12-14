@@ -443,7 +443,9 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   /// Keeps a strip for each part of the grid on screen or within `stripMargin` of it, drops the others
   /// and draws those whose image is missing or out of date.
   private func updateStrips() {
-    guard let window, offScreenLayer == nil, tableRect.width > 0, tableRect.height > 0 else {
+    // Not before the view has a frame: what is on screen can't be known, and strips drawn
+    // then on the main thread were wasted work for tables SwiftUI hadn't placed yet.
+    guard let window, offScreenLayer == nil, tableRect.width > 0, tableRect.height > 0, bounds.width > 0, bounds.height > 0 else {
       dropStrips()
       return
     }
