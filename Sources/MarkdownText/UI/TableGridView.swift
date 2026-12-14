@@ -270,7 +270,8 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   /// `update` runs before SwiftUI gives the view its new frame, and strips drawn for the old
   /// size left a growing table blank or a shrinking one overhanging until the next round.
   private var tableRect = CGRect.zero
-  /// When each cell started fading in, nil once shown (tests read it).
+  /// When each cell started fading in, or nil for a cell that never fades (shown before fading
+  /// started); a start time stays after the fade ends (tests read it).
   var fadeStarts: [[CFTimeInterval?]] { appeared }
   /// How often a strip has been marked for redrawing (tests read it).
   func stripVersion(column: Int, row: Int) -> Int { shared.version(of: StripKey(column: column, row: row)) }
