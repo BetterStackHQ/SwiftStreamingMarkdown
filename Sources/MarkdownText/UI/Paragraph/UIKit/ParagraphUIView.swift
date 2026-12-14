@@ -40,11 +40,13 @@ class ParagraphUIView: UITextView {
     proseElements?.count ?? super.accessibilityElementCount()
   }
 
+  // swiftlint:disable:next no_any
   override func accessibilityElement(at index: Int) -> Any? {
     guard let proseElements else { return super.accessibilityElement(at: index) }
     return proseElements.indices.contains(index) ? proseElements[index] : nil
   }
 
+  // swiftlint:disable:next no_any
   override func index(ofAccessibilityElement element: Any) -> Int {
     guard let proseElements else { return super.index(ofAccessibilityElement: element) }
     return proseElements.firstIndex { $0 === element as AnyObject } ?? NSNotFound

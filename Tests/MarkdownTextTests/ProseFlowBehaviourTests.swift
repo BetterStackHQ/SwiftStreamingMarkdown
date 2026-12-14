@@ -50,7 +50,7 @@ final class ProseFlowBehaviourTests: XCTestCase {
       "Freeze the pipeline",
       "Revert the deploy",
       "One",
-      "Two",
+      "Two"
     ])
     XCTAssertFalse(text.string.contains("\u{2028}"))
   }
@@ -84,7 +84,7 @@ final class ProseFlowBehaviourTests: XCTestCase {
       markdownListAccessibilityLabel(for: "Freeze the pipeline", at: 0, length: 2),
       markdownListAccessibilityLabel(for: "Revert the deploy", at: 1, length: 2) + ", " + String.taskListItemChecked,
       markdownListAccessibilityLabel(for: "One", at: 0, length: 2),
-      markdownListAccessibilityLabel(for: "Two", at: 1, length: 2),
+      markdownListAccessibilityLabel(for: "Two", at: 1, length: 2)
     ])
     XCTAssertTrue(elements[0].accessibilityTraits.contains(.header))
     XCTAssertFalse(elements[1].accessibilityTraits.contains(.header))

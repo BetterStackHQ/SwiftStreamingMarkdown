@@ -217,12 +217,11 @@ struct ProseFlowBuilder {
 
   private mutating func appendUnorderedList(_ items: [MarkdownListItem], nestedLevel: Int, indent: CGFloat) {
     let listIndent = indent + CGFloat(nestedLevel) * ProseListMetrics.bulletNestingIndent
-    let textIndent = listIndent + ProseListMetrics.bulletColumn + ProseListMetrics.bulletGap
     for (index, item) in items.enumerated() {
       if index > 0 { pendingGap = ProseListMetrics.bulletItemSpacing }
       let kind: ProseListMarker.Kind = item.checkbox.map { .checkbox(checked: $0 == .checked) }
         ?? .bullet(filled: nestedLevel % 2 == 0)
-      appendItem(item, kind: kind, markerX: listIndent, markerWidth: ProseListMetrics.bulletColumn, textIndent: textIndent,
+      appendItem(item, kind: kind, markerX: listIndent, markerWidth: ProseListMetrics.bulletColumn,
                  contentSpacing: ProseListMetrics.bulletGap,
                  label: unorderedLabel(item, index: index, count: items.count),
                  nestedIndent: listIndent, spacing: ProseListMetrics.bulletItemSpacing)
@@ -250,15 +249,16 @@ struct ProseFlowBuilder {
         guard case .paragraph(_, let contents) = child else { return nil }
         return markdownListAccessibilityLabel(for: contents.string, at: index, length: items.count)
       }
-      appendItem(item, kind: kind, markerX: indent, markerWidth: markerWidth,
-                 textIndent: indent + markerWidth + marker.contentSpacing, contentSpacing: marker.contentSpacing,
+      appendItem(item, kind: kind, markerX: indent, markerWidth: markerWidth, contentSpacing: marker.contentSpacing,
                  label: label, nestedIndent: indent + marker.nestedIndent, spacing: marker.itemSpacing)
     }
   }
 
   /// One list item: its first block beside the marker, the rest stacked below it.
   private mutating func appendItem(_ item: MarkdownListItem, kind: ProseListMarker.Kind, markerX: CGFloat, markerWidth: CGFloat,
-                                   textIndent: CGFloat, contentSpacing: CGFloat, label: String?, nestedIndent: CGFloat, spacing: CGFloat) {
+                                   contentSpacing: CGFloat, label: String?, nestedIndent: CGFloat, spacing: CGFloat) {
+    // The item's text starts past the marker column and the gap after it.
+    let textIndent = markerX + markerWidth + contentSpacing
     // The row's spacing before its trailing Spacer, that Spacer, and the block's own Spacer.
     let rowReserve = contentSpacing + 2 * ProseListMetrics.spacerMinimum
     guard let first = item.children.first else { return }
@@ -307,7 +307,8 @@ struct ProseFlowBuilder {
     let range = NSRange(location: 0, length: line.length)
     // A hard line break inside a block starts a paragraph with no gap above it, as it does in
     // the block's own text view; only the block's first paragraph carries the gap.
-    let continuation = style.mutableCopy() as! NSMutableParagraphStyle
+    let continuation = NSMutableParagraphStyle()
+    continuation.setParagraphStyle(style)
     continuation.paragraphSpacingBefore = 0
     line.addAttribute(.paragraphStyle, value: continuation, range: range)
     let first = (line.string as NSString).paragraphRange(for: NSRange(location: 0, length: 0))
@@ -504,7 +505,8 @@ enum ProseBlockRounding {
           abs(style.paragraphSpacing - spacing) > 0.001 else { return false }
     storage.enumerateAttribute(.paragraphStyle, in: paragraph) { value, range, _ in
       guard let current = value as? NSParagraphStyle else { return }
-      let updated = current.mutableCopy() as! NSMutableParagraphStyle
+      let updated = NSMutableParagraphStyle()
+      updated.setParagraphStyle(current)
       updated.paragraphSpacing = spacing
       storage.addAttribute(.paragraphStyle, value: updated, range: range)
     }
@@ -564,7 +566,8 @@ enum ProseBlockRounding {
         changed = setSpacing(after: spacing, in: storage, paragraph: previous) || changed
       }
       if style.paragraphSpacingBefore != 0 {
-        let updated = style.mutableCopy() as! NSMutableParagraphStyle
+        let updated = NSMutableParagraphStyle()
+        updated.setParagraphStyle(style)
         updated.paragraphSpacingBefore = 0
         storage.addAttribute(.paragraphStyle, value: updated, range: firstInBlock)
         changed = true
@@ -572,7 +575,8 @@ enum ProseBlockRounding {
       previousLast = text.paragraphRange(for: NSRange(location: NSMaxRange(block) - (block.length > 0 ? 1 : 0), length: 0))
       // The block measured on its own, as its own text view would be.
       let alone = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: block))
-      let firstStyle = style.mutableCopy() as! NSMutableParagraphStyle
+      let firstStyle = NSMutableParagraphStyle()
+      firstStyle.setParagraphStyle(style)
       firstStyle.paragraphSpacingBefore = 0
       alone.addAttribute(.paragraphStyle, value: firstStyle, range: NSRange(location: 0, length: firstInBlock.length))
       let height = ProseBlockMeasurer.height(of: alone, width: width)

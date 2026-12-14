@@ -1,4 +1,9 @@
 //
+//  Copyright (c) Microsoft Corporation. All rights reserved.
+//  Licensed under the MIT License. See LICENSE in the project root for license information.
+//
+
+//
 //  ParagraphAccessibilityRangeTests.swift
 //  The accessibility label/actions pass must never index past the string it enumerates.
 //  Build 3.0.3 crashed with `NSRangeException` from `generateAccessibilityContent` when a
