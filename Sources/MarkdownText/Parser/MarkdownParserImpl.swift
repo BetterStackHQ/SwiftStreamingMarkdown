@@ -24,6 +24,13 @@ public final class MarkdownParserImpl: MarkdownParser {
 
   /// Parse `text` into a `MarkdownParseResult`. See `MarkdownParser.parse(text:option:)`.
   public func parse(text: String, option: MarkdownParseOption) async -> MarkdownParseResult {
+    parseNow(text: text, option: option)
+  }
+
+  /// The same parse, on the calling thread. Nothing in it waits on anything: the `async` of
+  /// `parse(text:option:)` is the protocol's, so a caller that needs the result before its first
+  /// layout (`MarkdownView`'s `parsesBeforeFirstLayout`) can have it now.
+  func parseNow(text: String, option: MarkdownParseOption) -> MarkdownParseResult {
     let targetString = latexPreprocessor.process(input: text, matchingRules: option.latexMatchingRules)
 
     // Smart substitution runs in the same cmark pass that unescapes backslash-escaped literal text, so escaping alone can't opt a run out of it.
