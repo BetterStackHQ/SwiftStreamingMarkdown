@@ -1,4 +1,9 @@
 //
+//  Copyright (c) Microsoft Corporation. All rights reserved.
+//  Licensed under the MIT License. See LICENSE in the project root for license information.
+//
+
+//
 //  InlineCodeChipAndInertCitationTests.swift
 //  Inline code drawn as a rounded, bordered chip; citations that are chips but not links.
 //
@@ -73,7 +78,7 @@ final class InlineCodeChipAndInertCitationTests: XCTestCase {
   func test_segmentsOnOneLineMergeIntoOneChip() {
     let merged = ParagraphUIView.mergingRectsPerLine([
       CGRect(x: 0, y: 0, width: 10, height: 20), CGRect(x: 10, y: 0, width: 5, height: 20),
-      CGRect(x: 0, y: 20, width: 8, height: 20),
+      CGRect(x: 0, y: 20, width: 8, height: 20)
     ])
     XCTAssertEqual(merged, [CGRect(x: 0, y: 0, width: 15, height: 20), CGRect(x: 0, y: 20, width: 8, height: 20)])
   }

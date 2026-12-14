@@ -1,4 +1,9 @@
 //
+//  Copyright (c) Microsoft Corporation. All rights reserved.
+//  Licensed under the MIT License. See LICENSE in the project root for license information.
+//
+
+//
 //  InlineCodeChip.swift
 //  The attribute an inline code run carries when the inline style asks for a rounded or
 //  bordered chip. TextKit's own `.backgroundColor` is a square per-glyph fill with no
@@ -35,6 +40,7 @@ final class InlineCodeChipAttribute: NSObject {
   /// Horizontal breathing room the chip adds past the glyph run on each side (web `px-0.5`).
   static let horizontalPadding: CGFloat = 2
 
+  // swiftlint:disable:next no_any
   override func isEqual(_ object: Any?) -> Bool {
     guard let other = object as? InlineCodeChipAttribute else { return false }
     return fillColor == other.fillColor && borderColor == other.borderColor && cornerRadius == other.cornerRadius
