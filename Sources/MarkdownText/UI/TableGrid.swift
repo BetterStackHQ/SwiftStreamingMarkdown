@@ -37,4 +37,26 @@ struct TableGrid {
 
   static let empty = TableGrid(size: .zero, rows: [], rowFrames: [], borders: [], headerFrame: .zero)
 }
+
+/// A cache that keeps what was used in the current and the previous generation. A value used
+/// again moves into the current one; `endGeneration` drops whatever the previous one still
+/// holds, so the cache never outgrows two generations' keys.
+struct TwoGenerationCache<Key: Hashable, Value> {
+  private(set) var current: [Key: Value] = [:]
+  private(set) var previous: [Key: Value] = [:]
+
+  var count: Int { current.count + previous.count }
+
+  mutating func value(for key: Key, _ make: () -> Value) -> Value {
+    if let value = current[key] { return value }
+    let value = previous.removeValue(forKey: key) ?? make()
+    current[key] = value
+    return value
+  }
+
+  mutating func endGeneration() {
+    previous = current
+    current = [:]
+  }
+}
 #endif

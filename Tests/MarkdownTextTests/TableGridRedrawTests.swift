@@ -18,10 +18,10 @@ final class TableGridRedrawTests: XCTestCase {
     NSAttributedString(string: string, attributes: [.font: font, .foregroundColor: color])
   }
 
-  private func grid(_ rows: [[NSAttributedString]], measurer: TableGridMeasurer = TableGridMeasurer()) -> TableGrid {
+  private func grid(_ rows: [[NSAttributedString]], measurer: TableGridMeasurer = TableGridMeasurer(), dividers: Bool = true) -> TableGrid {
     measurer.grid(
       cells: rows, attachments: rows.map { $0.map { _ in false } }, columnMaxWidths: rows[0].map { _ in 200 },
-      fillWidth: 342, showsColumnDividers: true
+      fillWidth: 342, showsColumnDividers: dividers
     )
   }
 
@@ -48,21 +48,21 @@ final class TableGridRedrawTests: XCTestCase {
     var flipped = table
     flipped.rightToLeft = true
     view.update(grid: flipped, borderColor: .separator, headerBackgroundColor: .secondarySystemBackground)
-    XCTAssertEqual(view.lastInvalidated, view.bounds)
+    XCTAssertEqual(view.lastInvalidated, CGRect(origin: .zero, size: table.size))
   }
 
   func testABorderColourChangeRedrawsTheWholeTable() {
     let table = grid(rows)
     let view = view(showing: table)
     view.update(grid: table, borderColor: .systemRed, headerBackgroundColor: .secondarySystemBackground)
-    XCTAssertEqual(view.lastInvalidated, view.bounds)
+    XCTAssertEqual(view.lastInvalidated, CGRect(origin: .zero, size: table.size))
   }
 
   func testAHeaderColourChangeRedrawsTheWholeTable() {
     let table = grid(rows)
     let view = view(showing: table)
     view.update(grid: table, borderColor: .separator, headerBackgroundColor: .systemYellow)
-    XCTAssertEqual(view.lastInvalidated, view.bounds)
+    XCTAssertEqual(view.lastInvalidated, CGRect(origin: .zero, size: table.size))
   }
 
   func testATextColourChangeRedrawsItsRow() {
@@ -87,6 +87,39 @@ final class TableGridRedrawTests: XCTestCase {
     view.update(grid: longer, borderColor: .separator, headerBackgroundColor: .secondarySystemBackground)
     XCTAssertTrue(view.lastInvalidated.contains(longer.rowFrames[3].insetBy(dx: 0, dy: 1)))
     XCTAssertFalse(view.lastInvalidated.intersects(longer.rowFrames[0]))
+  }
+
+  func testColumnDividersSwitchedOffRedrawWhereTheyWere() {
+    let table = grid(rows)
+    let view = view(showing: table)
+    let plain = grid(rows, dividers: false)
+    XCTAssertEqual(plain.rowFrames, table.rowFrames)
+    view.update(grid: plain, borderColor: .separator, headerBackgroundColor: .secondarySystemBackground)
+    let divider = try? XCTUnwrap(table.borders.first { $0.width < $0.height })
+    XCTAssertTrue(view.lastInvalidated.contains(divider ?? .null))
+  }
+
+  func testAStreamedRowMarksItsStripsBeforeTheViewIsResized() {
+    let measurer = TableGridMeasurer()
+    let short = grid(rows, measurer: measurer)
+    let view = view(showing: short)
+    let many = rows + (1...40).map { [text("host-\($0)"), text("\($0) ms")] }
+    let tall = grid(many, measurer: measurer)
+    XCTAssertGreaterThan(tall.size.height, 512)
+    // SwiftUI resizes the view after `update`; the new rows' strips must be marked already.
+    view.update(grid: tall, borderColor: .separator, headerBackgroundColor: .secondarySystemBackground)
+    XCTAssertGreaterThan(view.stripVersion(column: 0, row: 1), 0)
+  }
+
+  func testFadingSwitchedOnLeavesShownCellsShown() throws {
+    guard #available(iOS 18, *) else { throw XCTSkip("cells fade in only from iOS 18") }
+    let measurer = TableGridMeasurer()
+    let table = grid(rows, measurer: measurer)
+    let view = view(showing: table)
+    let longer = grid(rows + [[text("db"), text("9 ms")]], measurer: measurer)
+    view.update(grid: longer, borderColor: .separator, headerBackgroundColor: .secondarySystemBackground, fadesInNewCells: true)
+    XCTAssertTrue(view.fadeStarts.prefix(3).allSatisfy { $0.allSatisfy { $0 == nil } }, "cells shown before fading switched on")
+    XCTAssertTrue(view.fadeStarts[3].allSatisfy { $0 != nil }, "the new row fades in")
   }
 }
 #endif

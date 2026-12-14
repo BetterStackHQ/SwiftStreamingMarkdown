@@ -154,28 +154,6 @@ final class TableGridMeasurer {
   }
 }
 
-/// A cache that keeps what was used in the current and the previous generation. A value used
-/// again moves into the current one; `endGeneration` drops whatever the previous one still
-/// holds, so the cache never outgrows two generations' keys.
-struct TwoGenerationCache<Key: Hashable, Value> {
-  private(set) var current: [Key: Value] = [:]
-  private(set) var previous: [Key: Value] = [:]
-
-  var count: Int { current.count + previous.count }
-
-  mutating func value(for key: Key, _ make: () -> Value) -> Value {
-    if let value = current[key] { return value }
-    let value = previous.removeValue(forKey: key) ?? make()
-    current[key] = value
-    return value
-  }
-
-  mutating func endGeneration() {
-    previous = current
-    current = [:]
-  }
-}
-
 private let tableLinkKey = NSAttributedString.Key("SwiftStreamingMarkdown.tableLink")
 
 /// Draws a whole table in one view.
@@ -288,6 +266,14 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   private var source: Source?
   /// What the last update marked for redrawing, in the view's coordinates (tests read it).
   private(set) var lastInvalidated = CGRect.null
+  /// The table's size from its grid. Strips are placed from it, not from the view's bounds:
+  /// `update` runs before SwiftUI gives the view its new frame, and strips drawn for the old
+  /// size left a growing table blank or a shrinking one overhanging until the next round.
+  private var tableRect = CGRect.zero
+  /// When each cell started fading in, nil once shown (tests read it).
+  var fadeStarts: [[CFTimeInterval?]] { appeared }
+  /// How often a strip has been marked for redrawing (tests read it).
+  func stripVersion(column: Int, row: Int) -> Int { shared.version(of: StripKey(column: column, row: row)) }
   var openURL: ((URL) -> Void)?
   private lazy var tap: UITapGestureRecognizer = {
     let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
@@ -299,6 +285,8 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     super.init(frame: frame)
     backgroundColor = .clear
     isOpaque = false
+    // A strip that still shows the old, larger table is cut at the view's edge.
+    layer.masksToBounds = true
     addGestureRecognizer(tap)
     isAccessibilityElement = false
   }
@@ -330,9 +318,14 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     if #unavailable(iOS 18) { fades = false }  // the transition fades only from iOS 18
     let wasFading = !appeared.isEmpty
     if fades {
-      let now = CACurrentMediaTime()
+      // Cells already shown before fading switched on (a finished reply that streams again)
+      // stay shown; only cells new since then fade in.
+      let now = CACurrentMediaTime(), shown = wasFading ? [] : old.grid.rows
       appeared = grid.rows.enumerated().map { r, row in
-        row.indices.map { c in r < appeared.count && c < appeared[r].count ? appeared[r][c] : now }
+        row.indices.map { c -> CFTimeInterval? in
+          if r < appeared.count && c < appeared[r].count { return appeared[r][c] }
+          return r < shown.count && c < shown[r].count ? nil : now
+        }
       }
     } else {
       appeared = []
@@ -408,11 +401,11 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   /// The view's own layer draws nothing: its strips' layers show the table.
   override func display(_ layer: CALayer) {}
 
-  override func setNeedsDisplay() { invalidate(bounds) }
+  override func setNeedsDisplay() { invalidate(tableRect) }
   override func setNeedsDisplay(_ rect: CGRect) { invalidate(rect) }
 
   private func stripKeys(in rect: CGRect) -> [StripKey] {
-    let area = rect.intersection(bounds)
+    let area = rect.intersection(tableRect)
     guard !area.isNull, !area.isEmpty else { return [] }
     let size = Self.stripSize
     let columns = Int((area.minX / size.width).rounded(.down))...Int(((area.maxX / size.width).rounded(.up)) - 1)
@@ -424,7 +417,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     // Cut at the table's edges, rounded up to a whole point, so a short table keeps a short
     // image. A strip cut at a fraction of a point (162.333 pt for 487 px at 3x) had its image
     // filtered as if scaled by a hair, which softened text edges.
-    let size = Self.stripSize, edge = CGRect(x: 0, y: 0, width: bounds.width.rounded(.up), height: bounds.height.rounded(.up))
+    let size = Self.stripSize, edge = CGRect(x: 0, y: 0, width: tableRect.width.rounded(.up), height: tableRect.height.rounded(.up))
     return CGRect(x: CGFloat(key.column) * size.width, y: CGFloat(key.row) * size.height, width: size.width, height: size.height)
       .intersection(edge)
   }
@@ -450,7 +443,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
   /// Keeps a strip for each part of the grid on screen or within `stripMargin` of it, drops the others
   /// and draws those whose image is missing or out of date.
   private func updateStrips() {
-    guard let window, offScreenLayer == nil, bounds.width > 0, bounds.height > 0 else {
+    guard let window, offScreenLayer == nil, tableRect.width > 0, tableRect.height > 0 else {
       dropStrips()
       return
     }
@@ -580,6 +573,7 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
     shared.snapshot = next
     accessibilityElements = nil
     lastInvalidated = .null
+    tableRect = CGRect(origin: .zero, size: source.grid.size)
     if let old, let dirty = Self.changedRect(from: old, to: next) {
       if !dirty.isEmpty { setNeedsDisplay(dirty) }
     } else {
@@ -609,6 +603,12 @@ final class TableGridUIView: UIView, UIGestureRecognizerDelegate {
         && drawnBefore.count == drawnNow.count && zip(drawnBefore, drawnNow).allSatisfy { $0.isEqual(to: $1) }
         && zip(before, row).allSatisfy { $0.textFrame == $1.textFrame && $0.frame == $1.frame && $0.isAttachment == $1.isAttachment }
       if !same { dirty = dirty.union(new.rowFrames[index].union(old.rowFrames[index])) }
+    }
+    // Rules and dividers that appeared or went away (column dividers switched on or off).
+    let oldBorders = Set(old.borders.map { [$0.minX, $0.minY, $0.width, $0.height] })
+    let newBorders = Set(new.borders.map { [$0.minX, $0.minY, $0.width, $0.height] })
+    for border in oldBorders.symmetricDifference(newBorders) {
+      dirty = dirty.union(CGRect(x: border[0], y: border[1], width: border[2], height: border[3]))
     }
     if old.rows.count != new.rows.count, let last = old.rowFrames.last {
       dirty = dirty.union(last)  // the old last row gains its bottom rule
