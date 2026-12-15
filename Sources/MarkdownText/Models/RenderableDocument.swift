@@ -35,6 +35,11 @@ public struct RenderableDocument: Equatable, Sendable {
   ///   - document: The parsed markdown tree.
   ///   - config: Styling and behavior used during conversion.
   public init(document: Markdown.Document, config: MarkdownRenderConfig) async {
+    self.init(converting: document, config: config)
+  }
+
+  /// The same conversion, on the calling thread (see `MarkdownParserImpl.parseNow`).
+  init(converting document: Markdown.Document, config: MarkdownRenderConfig) {
     self.renderables = document.convert(with: config)
   }
 
